@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import crypto from 'crypto';
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import { verifyAccessToken } from '../auth/jwt.js';
 import { ChatMessage } from '../models/mongo/ChatMessage.js';
@@ -7,6 +8,7 @@ import { RealtimeSession } from '../models/mongo/RealtimeSession.js';
 import { queryPostgres, queryPostgresSingle } from '../config/db.js';
 import { CallsService } from '../services/calls.service.js';
 import { BillingService } from '../services/billing.service.js';
+import { StorageService } from '../services/storage.service.js';
 import { inMemoryChatStore } from '../controllers/chat.controller.js';
 
 interface AuthenticatedSocket extends Socket {
@@ -449,6 +451,7 @@ export function initSocketServer(io: SocketIOServer) {
           console.log('[Socket.IO] send_message received from socket', socket.id, 'data:', JSON.stringify(data));
         const parsed = typeof data === 'string' ? JSON.parse(data) : data;
         const { consultationId, recipientId, content, messageType = 'text', mediaUrl, metadata } = parsed;
+        const effectiveContent = content || parsed.text || parsed.message || (mediaUrl ? (messageType === 'image' ? '📷 Palm Photo' : 'Attachment') : '');
         if (!userId) {
           console.warn('[Socket.IO] send_message rejected - unauthenticated socket:', socket.id);
           if (callback) callback({ success: false, error: 'Unauthorized: Authentication required to send messages' });
@@ -465,8 +468,8 @@ export function initSocketServer(io: SocketIOServer) {
         const senderId = userId;
         const senderRole = userRole || (senderId.includes('astrologer') ? 'astrologer' : 'customer');
 
-        if (!consultationId || !content) {
-          console.warn('[Socket.IO] send_message rejected - missing fields:', { consultationId, content });
+        if (!consultationId || (!effectiveContent && !mediaUrl)) {
+          console.warn('[Socket.IO] send_message rejected - missing fields:', { consultationId, content: effectiveContent, mediaUrl });
           if (callback) callback({ success: false, error: 'Missing consultationId or content' });
           return;
         }
@@ -546,6 +549,20 @@ export function initSocketServer(io: SocketIOServer) {
           return;
         }
 
+        // If photo was sent as base64, save to backend filesystem
+        let persistentMediaUrl = mediaUrl;
+        if (typeof mediaUrl === 'string' && mediaUrl.startsWith('data:')) {
+          try {
+            const extMatch = mediaUrl.match(/^data:image\/(\w+);base64,/);
+            const ext = extMatch ? `.${extMatch[1] === 'jpeg' ? 'jpg' : extMatch[1]}` : '.jpg';
+            const filename = `palm_chat_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+            persistentMediaUrl = await StorageService.saveBase64File('chat', filename, mediaUrl);
+            console.log(`[Socket.IO] Saved chat palm photo to backend filesystem: ${persistentMediaUrl}`);
+          } catch (saveErr) {
+            console.error('[Socket.IO] Failed to save chat photo to backend:', saveErr);
+          }
+        }
+
         const messageId = parsed.id || parsed._id || `${Date.now()}-${Math.random().toString(36).substring(7)}`;
 
         // Persist message in MongoDB (if connected)
@@ -556,9 +573,9 @@ export function initSocketServer(io: SocketIOServer) {
           senderRole: effectiveSenderRole,
           sender: effectiveSenderRole,
           recipientId: effectiveRecipientId,
-          messageType,
-          content,
-          mediaUrl,
+          messageType: persistentMediaUrl ? 'image' : messageType,
+          content: effectiveContent,
+          mediaUrl: persistentMediaUrl,
           status: 'sent',
           metadata: metadata || {},
         };
@@ -572,7 +589,8 @@ export function initSocketServer(io: SocketIOServer) {
           id: messageId,
           senderRole: effectiveSenderRole,
           sender: effectiveSenderRole,
-          text: content,
+          text: effectiveContent,
+          content: effectiveContent,
           consultationId,
           consultation_id: consultationId,
           senderId,

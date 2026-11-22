@@ -190,11 +190,12 @@ export class StorageService {
       fs.mkdirSync(folderPath, { recursive: true });
     }
     const filePath = path.join(folderPath, safeName);
-    const buffer = Buffer.from(base64Data.replace(/^data:image\/\w+;base64,/, ''), 'base64');
+    const cleanData = base64Data.replace(/^data:[^;]+;base64,/, '');
+    const buffer = Buffer.from(cleanData, 'base64');
     
-    // Check size cap (5MB max for base64)
-    if (buffer.length > 5 * 1024 * 1024) {
-      throw new Error('Base64 file payload exceeds 5MB limit');
+    // Check size cap (10MB max for base64)
+    if (buffer.length > 10 * 1024 * 1024) {
+      throw new Error('Base64 file payload exceeds 10MB limit');
     }
 
     await fs.promises.writeFile(filePath, buffer);

@@ -22,6 +22,7 @@ import payoutsRoutes from './routes/payouts.routes.js';
 import astrologyRoutes from './routes/astrology.routes.js';
 import adminRoutes from './routes/admin.routes.js';
 import razorpayCheckoutRoutes from './routes/razorpay-checkout.routes.js';
+import { PrivacyController } from './controllers/privacy.controller.js';
 
 import { checkDatabaseHealth, queryPostgres, queryPostgresSingle } from './config/db.js';
 import { checkRedisHealth } from './config/redis.js';
@@ -69,7 +70,8 @@ app.use(
       directives: {
         defaultSrc: ["'self'"],
         scriptSrc: ["'self'"],
-        styleSrc: ["'self'", "'unsafe-inline'"],
+        styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+        fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
         imgSrc: ["'self'", 'data:', 'blob:', 'http:', 'https:'],
         connectSrc: ["'self'", 'http:', 'https:', 'ws:', 'wss:'],
         frameAncestors: ["'self'"],
@@ -254,6 +256,10 @@ app.get('/uploads/documents/:filename', authenticate, async (req: AuthenticatedR
   }
 });
 
+// Official Google Play & App Store Privacy Policy Endpoint
+app.get('/privacy', PrivacyController.getPrivacyPolicy);
+app.get('/api/privacy', PrivacyController.getPrivacyPolicy);
+
 // Root endpoint for browser visits
 app.get('/', (_req: Request, res: Response) => {
   res.status(200).json({
@@ -264,6 +270,7 @@ app.get('/', (_req: Request, res: Response) => {
     endpoints: {
       liveness: '/health',
       readiness: '/ready',
+      privacyPolicy: '/privacy',
       apiHealth: '/api/health',
       auth: '/api/auth',
       astrologers: '/api/astrologers',

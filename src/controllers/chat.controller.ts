@@ -1,4 +1,5 @@
 import { Response } from 'express';
+import crypto from 'crypto';
 import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { ChatMessage } from '../models/mongo/ChatMessage.js';
 import { ChatConversation } from '../models/mongo/ChatConversation.js';
@@ -181,9 +182,9 @@ export class ChatController {
       const userId = req.user?.userId;
       const userRole = req.user?.role?.toLowerCase() || 'customer';
       const { consultationId, recipientId, content, text, message, messageType = 'text', mediaUrl, metadata, id, _id } = req.body;
-      const effectiveContent = content || text || message;
+      const effectiveContent = content || text || message || (mediaUrl ? (messageType === 'image' ? '📷 Palm Photo' : 'Attachment') : '');
 
-      if (!consultationId || !effectiveContent || !userId) {
+      if (!consultationId || (!effectiveContent && !mediaUrl) || !userId) {
         res.status(400).json({ success: false, error: 'Missing required fields' });
         return;
       }
@@ -241,6 +242,20 @@ export class ChatController {
         return;
       }
 
+      // Persist photos/attachments to backend filesystem
+      let persistentMediaUrl = mediaUrl;
+      if (typeof mediaUrl === 'string' && mediaUrl.startsWith('data:')) {
+        try {
+          const extMatch = mediaUrl.match(/^data:image\/(\w+);base64,/);
+          const ext = extMatch ? `.${extMatch[1] === 'jpeg' ? 'jpg' : extMatch[1]}` : '.jpg';
+          const filename = `palm_chat_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+          persistentMediaUrl = await StorageService.saveBase64File('chat', filename, mediaUrl);
+          console.log(`[ChatController] Persisted chat photo to backend storage: ${persistentMediaUrl}`);
+        } catch (saveErr) {
+          console.error('[ChatController] Error saving base64 chat photo to backend:', saveErr);
+        }
+      }
+
       const messageId = id || _id || `${Date.now()}-${Math.random().toString(36).substring(7)}`;
       const msgData: any = {
         conversationId: consultationId,
@@ -249,10 +264,10 @@ export class ChatController {
         senderRole: effectiveSenderRole,
         sender: effectiveSenderRole,
         recipientId: targetRecipientId,
-        messageType,
+        messageType: persistentMediaUrl ? 'image' : messageType,
         content: effectiveContent,
         text: effectiveContent,
-        mediaUrl,
+        mediaUrl: persistentMediaUrl,
         status: 'sent',
         metadata: metadata || {},
         createdAt: new Date(),
