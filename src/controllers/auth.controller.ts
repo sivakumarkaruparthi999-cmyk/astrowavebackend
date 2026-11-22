@@ -16,9 +16,13 @@ import { verifyFirebaseIdToken } from '../services/firebase.service.js';
 import { syncFirebaseUser } from '../services/user-sync.service.js';
 import { StorageService } from '../services/storage.service.js';
 
-const GOOGLE_CLIENT_ID =
-  process.env.GOOGLE_CLIENT_ID ||
-  '802385001901-6gksjs13opqpggp13841rqe33340psp2.apps.googleusercontent.com';
+const ALLOWED_GOOGLE_CLIENT_IDS = [
+  process.env.GOOGLE_CLIENT_ID,
+  '844336558857-n6s95nb6uc43cmp7aonedvpcpgaber8h.apps.googleusercontent.com',
+  '802385001901-6gksjs13opqpggp13841rqe33340psp2.apps.googleusercontent.com',
+].filter(Boolean) as string[];
+
+const GOOGLE_CLIENT_ID = ALLOWED_GOOGLE_CLIENT_IDS[0];
 const googleClient = new OAuth2Client();
 
 export function deriveNameFromEmail(email: string | null | undefined): string {
