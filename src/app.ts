@@ -434,11 +434,24 @@ app.get('/api/health', async (_req: Request, res: Response) => {
   });
 });
 
+// Gracefully route non-prefixed API requests (e.g. /astrologer-applications -> /api/astrologer-applications)
+app.use((req, res, next) => {
+  if (
+    !req.url.startsWith('/api') &&
+    !req.url.startsWith('/health') &&
+    !req.url.startsWith('/uploads')
+  ) {
+    req.url = `/api${req.url.startsWith('/') ? '' : '/'}${req.url}`;
+  }
+  next();
+});
+
 // 3. API Routes with Tiered Rate Limiting
 app.use('/api/auth', authRoutes);
 app.use('/api/users', usersRoutes);
 app.use('/api/astrologers', publicLimiter, astrologersRoutes);
 app.use('/api/astrologer-applications', astrologerApplicationsRoutes);
+app.use('/astrologer-applications', astrologerApplicationsRoutes);
 app.use('/api/consultations', consultationLimiter, consultationsRoutes);
 app.use('/api/chat', chatLimiter, chatRoutes);
 app.use('/api/pooja', publicLimiter, poojaRoutes);
