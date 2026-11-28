@@ -25,6 +25,15 @@ export async function cleanupTestData(): Promise<void> {
       `);
       logger.info(`[Cleanup] Removed ${res.length} test astrologer profiles from active view`);
     }
+
+    // Auto-resolve stale test consultations from weeks ago left in REQUESTED/ACCEPTED/ACTIVE
+    await queryPostgres(`
+      UPDATE consultations
+      SET state = CASE WHEN state = 'REQUESTED' THEN 'CANCELLED' ELSE 'ENDED' END,
+          updated_at = NOW()
+      WHERE state IN ('REQUESTED', 'ACCEPTED', 'ACTIVE')
+        AND created_at < NOW() - INTERVAL '1 hour'
+    `);
   } catch (err) {
     logger.warn('[Cleanup] Test data cleanup notice:', { error: String(err) });
   }

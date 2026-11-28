@@ -6,18 +6,95 @@ import { disconnectUserSockets, getSocketServer } from '../websocket/socket.serv
 export class AdminController {
   static async getDashboardStats(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      const totalUsers = await queryPostgresSingle("SELECT COUNT(*) AS count FROM users WHERE role = 'customer'");
-      const totalAstrologers = await queryPostgresSingle("SELECT COUNT(*) AS count FROM users WHERE role = 'astrologer'");
-      const activeConsultations = await queryPostgresSingle("SELECT COUNT(*) AS count FROM consultations WHERE state IN ('REQUESTED', 'ACCEPTED', 'ACTIVE')");
-      const totalRevenue = await queryPostgresSingle("SELECT COALESCE(SUM(amount), 0) AS revenue FROM payments WHERE status = 'paid'");
-      const totalCommissions = await queryPostgresSingle("SELECT COALESCE(SUM(platform_fee), 0) AS fees FROM commissions");
+      // 1. Auto-cleanup stale consultations left in REQUESTED/ACCEPTED/ACTIVE for > 1 hour
+      await queryPostgres(`
+        UPDATE consultations
+        SET state = CASE WHEN state = 'REQUESTED' THEN 'CANCELLED' ELSE 'ENDED' END,
+            updated_at = NOW()
+        WHERE state IN ('REQUESTED', 'ACCEPTED', 'ACTIVE')
+          AND created_at < NOW() - INTERVAL '1 hour'
+      `).catch(() => {});
+
+      // 2. Customers metrics (excluding soft-deleted)
+      const totalUsers = await queryPostgresSingle(
+        "SELECT COUNT(*) AS count FROM users WHERE role = 'customer' AND status != 'deleted'"
+      );
+      const newUsersThisWeek = await queryPostgresSingle(
+        "SELECT COUNT(*) AS count FROM users WHERE role = 'customer' AND status != 'deleted' AND created_at >= NOW() - INTERVAL '7 days'"
+      );
+
+      // 3. Astrologers metrics (must be active profile, excluding soft-deleted)
+      const activeAstrologers = await queryPostgresSingle(`
+        SELECT COUNT(*) AS count
+        FROM users u
+        JOIN astrologer_profiles ap ON u.id = ap.id
+        WHERE u.status != 'deleted' AND ap.is_verified = true
+      `);
+      const pendingAstrologers = await queryPostgresSingle(`
+        SELECT COUNT(*) AS count
+        FROM users u
+        JOIN astrologer_profiles ap ON u.id = ap.id
+        WHERE u.status != 'deleted' AND ap.is_verified = false
+      `);
+      const totalAstrologers = await queryPostgresSingle(`
+        SELECT COUNT(*) AS count
+        FROM users u
+        JOIN astrologer_profiles ap ON u.id = ap.id
+        WHERE u.status != 'deleted'
+      `);
+
+      // 4. Truly live consultations (running right now within last 1 hour)
+      const activeConsultations = await queryPostgresSingle(
+        "SELECT COUNT(*) AS count FROM consultations WHERE state IN ('REQUESTED', 'ACCEPTED', 'ACTIVE') AND created_at >= NOW() - INTERVAL '1 hour'"
+      );
+
+      // 5. Financials: gross consultations volume + platform commission
+      const consultRevenue = await queryPostgresSingle(`
+        SELECT COALESCE(SUM(total_amount), 0) AS gross_revenue,
+               COALESCE(SUM(platform_fee), 0) AS platform_commission
+        FROM consultations
+        WHERE state = 'ENDED'
+      `);
+      const paymentRevenue = await queryPostgresSingle(
+        "SELECT COALESCE(SUM(amount), 0) AS revenue FROM payments WHERE status = 'paid'"
+      );
+
+      const grossRevenue = Math.max(
+        Number(consultRevenue?.gross_revenue || 0),
+        Number(paymentRevenue?.revenue || 0)
+      );
+      const platformEarnings = Number(consultRevenue?.platform_commission || 0);
+
+      // 6. Real 7-day revenue trend from actual completed consultations
+      const revenueTrend = await queryPostgres(`
+        SELECT
+          TO_CHAR(d.day, 'Dy') AS name,
+          TO_CHAR(d.day, 'DD Mon') AS label,
+          COALESCE(SUM(c.total_amount), 0)::float AS total,
+          COALESCE(SUM(c.platform_fee), 0)::float AS commission
+        FROM (
+          SELECT generate_series(
+            DATE_TRUNC('day', NOW() - INTERVAL '6 days'),
+            DATE_TRUNC('day', NOW()),
+            INTERVAL '1 day'
+          ) AS day
+        ) d
+        LEFT JOIN consultations c ON DATE_TRUNC('day', c.created_at) = d.day AND c.state = 'ENDED'
+        GROUP BY d.day
+        ORDER BY d.day ASC
+      `).catch(() => []);
+
+      // 7. Recent users
       const recentUsers = await queryPostgres(`
         SELECT u.id, u.email, u.phone, u.role, u.status, u.created_at, p.full_name, p.avatar_url
         FROM users u
         LEFT JOIN profiles p ON u.id = p.id
+        WHERE u.status != 'deleted'
         ORDER BY u.created_at DESC
         LIMIT 8
       `);
+
+      // 8. Recent consultations with complete details
       const recentConsultations = await queryPostgres(`
         SELECT c.*, cp.full_name AS customer_name, ap.display_name AS astrologer_name
         FROM consultations c
@@ -31,10 +108,14 @@ export class AdminController {
         success: true,
         data: {
           totalUsers: Number(totalUsers?.count || 0),
+          newUsersThisWeek: Number(newUsersThisWeek?.count || 0),
+          activeAstrologers: Number(activeAstrologers?.count || 0),
+          pendingAstrologers: Number(pendingAstrologers?.count || 0),
           totalAstrologers: Number(totalAstrologers?.count || 0),
           activeConsultations: Number(activeConsultations?.count || 0),
-          totalRevenue: Number(totalRevenue?.revenue || 0),
-          platformEarnings: Number(totalCommissions?.fees || 0),
+          totalRevenue: grossRevenue,
+          platformEarnings,
+          revenueTrend: revenueTrend || [],
           recentUsers: recentUsers || [],
           recentConsultations: recentConsultations || [],
         },
