@@ -277,7 +277,7 @@ export class PrivacyController {
       <ul>
         <li><strong>Retention Period:</strong> We retain user profile data and consultation history only as long as your account remains active or as needed to provide services and comply with financial auditing regulations.</li>
         <li><strong>User Right to Deletion:</strong> You have the right to request permanent deletion of your account and all associated personal data (including profile information, Kundli charts, and chat history) at any time.</li>
-        <li><strong>How to Request Deletion:</strong> You can initiate account deletion directly within the mobile application settings (<em>Settings &gt; Account &gt; Delete Account</em>) or by emailing our Data Protection Officer at <a href="mailto:privacy@astrowave.app">privacy@astrowave.app</a>. Deletion requests are processed within 30 days.</li>
+        <li><strong>How to Request Deletion:</strong> You can initiate account deletion directly within the mobile application settings (<em>Settings &gt; Account &gt; Delete Account</em>) or by emailing our Data Protection Officer at <a href="mailto:astrowave.official999@gmail.com">astrowave.official999@gmail.com</a>. Deletion requests are processed within 30 days.</li>
       </ul>
 
       <h2><span class="num">7.</span> Data Security Measures</h2>
@@ -306,7 +306,7 @@ export class PrivacyController {
       <div class="contact-box">
         <p><strong>Astrowave Spiritual Technologies Pvt. Ltd.</strong></p>
         <p>Attention: Grievance Officer / Data Protection Officer</p>
-        <p>Email: <a href="mailto:privacy@astrowave.app">privacy@astrowave.app</a> / <a href="mailto:support@astrowave.app">support@astrowave.app</a></p>
+        <p>Email: <a href="mailto:astrowave.official999@gmail.com">astrowave.official999@gmail.com</a></p>
         <p>Official Portal: <a href="https://astrowavebackend-production.up.railway.app" target="_blank" rel="noopener">https://astrowavebackend-production.up.railway.app</a></p>
       </div>
     </div>
