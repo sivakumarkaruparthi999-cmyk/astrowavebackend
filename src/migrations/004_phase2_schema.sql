@@ -1,5 +1,5 @@
 -- ==============================================================================
--- 004_phase2_schema.sql - Phase 2 AstroTalk Database Architecture
+-- 004_phase2_schema.sql - Phase 2 Astrowave Database Architecture
 -- Adds Authoritative Tables for:
 --   - payment_attempts
 --   - refunds

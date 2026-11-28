@@ -20,7 +20,7 @@ VALUES (
     '00000000-0000-0000-0000-000000000001',
     'System Administrator',
     'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150',
-    'Super Administrator for AstroTalk platform',
+    'Super Administrator for Astrowave platform',
     NOW()
 ) ON CONFLICT (id) DO NOTHING;
 

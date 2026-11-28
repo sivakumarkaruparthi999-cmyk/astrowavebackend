@@ -1,5 +1,5 @@
 -- ==============================================================================
--- 001_schema.sql - AstroTalk Central PostgreSQL 18 Schema
+-- 001_schema.sql - Astrowave Central PostgreSQL 18 Schema
 -- Relational source of truth for users, profiles, astrologers, pandits,
 -- pooja rituals, muhurat, wallets, ledgers, payouts, commissions, and reviews.
 -- ==============================================================================

@@ -1,8 +1,8 @@
 {
-  "name": "astrotalk-backend",
+  "name": "astrowave-backend",
   "version": "1.0.0",
   "type": "module",
-  "description": "Centralized AstroTalk Backend API with PostgreSQL, MongoDB, JWT Auth, and Socket.IO",
+  "description": "Centralized Astrowave Backend API with PostgreSQL, MongoDB, JWT Auth, and Socket.IO",
   "main": "dist/server.js",
   "scripts": {
     "dev": "tsx watch src/server.ts",
