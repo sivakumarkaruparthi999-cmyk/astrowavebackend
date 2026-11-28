@@ -34,6 +34,13 @@ async function bootstrap() {
     logger.error('Admin setup check encountered an error:', adminErr);
   }
 
+  try {
+    const { cleanupTestData } = await import('./scripts/cleanup-test-data.js');
+    await cleanupTestData();
+  } catch (cleanupErr) {
+    logger.warn('Test data cleanup encountered a notice:', { error: String(cleanupErr) });
+  }
+
   // Create HTTP and WebSocket server
   const server = http.createServer(app);
 

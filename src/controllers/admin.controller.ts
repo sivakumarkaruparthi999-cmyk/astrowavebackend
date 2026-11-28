@@ -165,9 +165,52 @@ export class AdminController {
         JOIN astrologer_profiles ap ON u.id = ap.id
         LEFT JOIN profiles p ON u.id = p.id
         LEFT JOIN provider_earnings pe ON u.id = pe.provider_id
+        WHERE u.status != 'deleted'
         ORDER BY ap.is_verified ASC, ap.created_at DESC
       `);
       res.status(200).json({ success: true, data: astrologers || [] });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async deleteAstrologer(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      await queryPostgres(
+        `UPDATE users SET status = 'deleted', updated_at = NOW() WHERE id = $1`,
+        [id]
+      );
+      await queryPostgres(
+        `UPDATE astrologer_profiles SET is_online = false, is_verified = false, verification_status = 'rejected' WHERE id = $1`,
+        [id]
+      );
+      res.status(200).json({ success: true, message: 'Astrologer profile deleted successfully' });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async clearTestAstrologers(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      await queryPostgres(`
+        UPDATE users
+        SET status = 'deleted', updated_at = NOW()
+        WHERE role = 'astrologer' AND (
+          phone LIKE '+91980000%' OR 
+          phone IN ('+916301524134', '+917799666023') OR
+          email LIKE '%@astrowave.it.com' OR
+          email LIKE '%@astro.com' OR
+          email LIKE '%@astrotalk.com'
+        )
+      `);
+      await queryPostgres(`
+        UPDATE astrologer_profiles ap
+        SET is_online = false, is_verified = false
+        FROM users u
+        WHERE ap.id = u.id AND u.status = 'deleted'
+      `);
+      res.status(200).json({ success: true, message: 'All test astrologer data removed successfully' });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
     }
