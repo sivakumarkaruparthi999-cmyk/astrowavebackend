@@ -132,9 +132,11 @@ export class AstrologerApplicationsController {
       }
 
       // 3. User account link or provisioning (unapproved/pending)
+      const rawDigits = cleanPhone.replace(/\D/g, '').slice(-10);
       let existingUser = await queryPostgresSingle(
-        'SELECT id, role, is_verified FROM users WHERE email = $1 OR phone = $2',
-        [cleanEmail, cleanPhone]
+        `SELECT id, role, is_verified FROM users 
+         WHERE email = $1 OR phone = $2 OR (phone IS NOT NULL AND phone LIKE '%' || $3)`,
+        [cleanEmail, cleanPhone, rawDigits]
       );
 
       let userId = existingUser?.id;
@@ -179,6 +181,27 @@ export class AstrologerApplicationsController {
            VALUES ($1, $2, $3, NOW())
            ON CONFLICT (id) DO UPDATE SET full_name = EXCLUDED.full_name, avatar_url = EXCLUDED.avatar_url, updated_at = NOW()`,
           [userId, cleanFullName, savedPhotoUrl]
+        );
+
+        // Ensure astrologer profile entry exists for existing user
+        await queryPostgres(
+          `INSERT INTO astrologer_profiles (id, display_name, bio, specializations, experience_years, languages, is_verified, verification_status, per_minute_rate, call_per_minute_rate, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, false, 'pending', 25.0, 25.0, NOW())
+           ON CONFLICT (id) DO UPDATE SET
+             display_name = COALESCE(NULLIF(EXCLUDED.display_name, ''), astrologer_profiles.display_name),
+             bio = COALESCE(NULLIF(EXCLUDED.bio, ''), astrologer_profiles.bio),
+             specializations = EXCLUDED.specializations,
+             experience_years = EXCLUDED.experience_years,
+             languages = EXCLUDED.languages,
+             updated_at = NOW()`,
+          [
+            userId,
+            cleanDisplayName,
+            bio || '',
+            skillsArray,
+            Number(yearsOfExperience) || 0,
+            languagesArray,
+          ]
         );
       }
 

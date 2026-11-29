@@ -179,16 +179,16 @@ if (process.env.NODE_ENV !== 'production') {
   app.use(morgan('dev'));
 }
 
-// Request body size limits (1MB standard limit prevents memory exhaustion)
+// Request body size limits (25MB limit permits astrologer verification photo & document uploads)
 app.use(
   express.json({
-    limit: '1mb',
+    limit: '25mb',
     verify: (req: any, _res: any, buf: Buffer) => {
       req.rawBody = buf;
     },
   })
 );
-app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
 // Input sanitization against NoSQL injection, prototype pollution, and malicious operators
 app.use(sanitizeInputs);
