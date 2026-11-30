@@ -197,8 +197,22 @@ export async function verifyFirebaseIdToken(token: string, isTestMode = false): 
     unverifiedSignInProvider,
   });
 
+  // Support cross-project token verification for mobile apps (e.g. astrowave-ff7b5 and astrowave-bafb3)
+  const allowedProjectIds = [
+    appProjectId,
+    'astrowave-ff7b5',
+    'astrowave-bafb3',
+    process.env.FIREBASE_PROJECT_ID,
+  ].filter(Boolean) as string[];
+
+  let targetApp = app;
+  if (unverifiedAudience && allowedProjectIds.includes(unverifiedAudience) && unverifiedAudience !== appProjectId) {
+    const existing = getApps().find((a) => a.name === unverifiedAudience);
+    targetApp = existing || initializeApp({ projectId: unverifiedAudience }, unverifiedAudience);
+  }
+
   try {
-    const decoded = await getAuth(app).verifyIdToken(token);
+    const decoded = await getAuth(targetApp).verifyIdToken(token);
     console.log('[Firebase Auth Diagnostic] Token verification succeeded for uid:', decoded.uid);
     return {
       uid: decoded.uid,
@@ -209,6 +223,24 @@ export async function verifyFirebaseIdToken(token: string, isTestMode = false): 
       sign_in_provider: decoded.firebase?.sign_in_provider,
     };
   } catch (err: any) {
+    if (unverifiedAudience && allowedProjectIds.includes(unverifiedAudience) && targetApp === app) {
+      try {
+        const existing = getApps().find((a) => a.name === unverifiedAudience);
+        const audApp = existing || initializeApp({ projectId: unverifiedAudience }, unverifiedAudience);
+        const decoded = await getAuth(audApp).verifyIdToken(token);
+        console.log('[Firebase Auth Diagnostic] Audience fallback verification succeeded for uid:', decoded.uid);
+        return {
+          uid: decoded.uid,
+          email: decoded.email,
+          phone_number: decoded.phone_number,
+          name: decoded.name || (decoded as any).displayName,
+          picture: decoded.picture,
+          sign_in_provider: decoded.firebase?.sign_in_provider,
+        };
+      } catch (fallbackErr) {
+        // Fall through to original error handling
+      }
+    }
     const code = err?.code || '';
     const message = err?.message || 'Unknown error';
     console.error('[Firebase Auth Diagnostic] verifyIdToken failed:', {
