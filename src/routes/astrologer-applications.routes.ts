@@ -16,5 +16,6 @@ router.post('/admin/:id/approve', authenticate, requireRole(['admin', 'super_adm
 router.post('/admin/:id/reject', authenticate, requireRole(['admin', 'super_admin']), AstrologerApplicationsController.rejectApplication);
 router.post('/admin/:id/under-review', authenticate, requireRole(['admin', 'super_admin']), AstrologerApplicationsController.markUnderReview);
 router.put('/admin/:id', authenticate, requireRole(['admin', 'super_admin']), AstrologerApplicationsController.updateApplication);
+router.delete('/admin/:id', authenticate, requireRole(['admin', 'super_admin']), AstrologerApplicationsController.deleteApplication);
 
 export default router;

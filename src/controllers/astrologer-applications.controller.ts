@@ -783,6 +783,28 @@ export class AstrologerApplicationsController {
   }
 
   /**
+   * Admin: Delete Application
+   */
+  static async deleteApplication(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const app = await queryPostgresSingle(
+        'SELECT * FROM astrologer_applications WHERE id::text = $1 OR application_id = $1',
+        [id]
+      );
+      if (!app) {
+        res.status(404).json({ success: false, error: 'Application not found' });
+        return;
+      }
+      await queryPostgres('DELETE FROM astrologer_status_history WHERE application_id = $1', [app.id]);
+      await queryPostgres('DELETE FROM astrologer_applications WHERE id = $1', [app.id]);
+      res.status(200).json({ success: true, message: 'Application deleted successfully' });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  }
+
+  /**
    * Admin: Mark as Under Review
    */
   static async markUnderReview(req: AuthenticatedRequest, res: Response): Promise<void> {
