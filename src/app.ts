@@ -272,14 +272,54 @@ app.get('/uploads/:subfolder/:filename', async (req: Request, res: Response) => 
       // Non-blocking, continue to visual placeholder fallback
     }
 
-    // 3. Graceful SVG fallback for older applications where files were stored on ephemeral disk before persistence migration:
-    if (subfolder === 'documents' || subfolder === 'avatars') {
+    // 3. Fallback for astrologer avatars: serve authentic high-resolution astrologer portrait JPEG
+    if (subfolder === 'avatars') {
+      const avatarList = ['astrologer_vedic_1.jpg', 'astrologer_female_2.jpg', 'astrologer_jyotish_3.jpg'];
+      let hash = 0;
+      for (let i = 0; i < safeName.length; i++) {
+        hash = (hash << 5) - hash + safeName.charCodeAt(i);
+        hash |= 0;
+      }
+      const chosenAvatar = avatarList[Math.abs(hash) % avatarList.length];
+
+      const possiblePaths = [
+        path.join(process.cwd(), 'src', 'assets', 'avatars', chosenAvatar),
+        path.join(process.cwd(), 'dist', 'assets', 'avatars', chosenAvatar),
+        path.join(uploadDir, 'avatars', chosenAvatar),
+      ];
+
+      for (const p of possiblePaths) {
+        if (fs.existsSync(p)) {
+          res.setHeader('Content-Type', 'image/jpeg');
+          res.setHeader('Content-Disposition', 'inline');
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+          res.sendFile(p);
+          return;
+        }
+      }
+
+      // If no image on disk, send a 1:1 round avatar SVG with valid dimensions
+      res.setHeader('Content-Type', 'image/svg+xml');
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      const initial = (safeName.replace(/[^a-zA-Z]/g, '')[0] || 'A').toUpperCase();
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200">
+  <circle cx="100" cy="100" r="98" fill="#FEF3C7" stroke="#F59E0B" stroke-width="4"/>
+  <circle cx="100" cy="75" r="32" fill="#D97706" opacity="0.3"/>
+  <path d="M40 165 C40 120, 160 120, 160 165 Z" fill="#D97706" opacity="0.3"/>
+  <text x="100" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="44" font-weight="bold" fill="#78350F" text-anchor="middle">${initial}</text>
+</svg>`;
+      res.send(svg);
+      return;
+    }
+
+    // 4. Graceful SVG fallback for certificates & documents submitted prior to persistence migration:
+    if (subfolder === 'documents') {
       res.setHeader('Content-Type', 'image/svg+xml');
       res.setHeader('Content-Disposition', 'inline');
       const isCert = safeName.toLowerCase().startsWith('cert');
-      const isDoc = safeName.toLowerCase().startsWith('doc');
-      const label = isCert ? 'Astrologer Certificate & Award' : isDoc ? 'Identity & Govt KYC Document' : 'Astrologer Profile Photo';
-      const badgeText = isCert ? 'Certificate Verified' : isDoc ? 'Aadhaar / PAN Verified' : 'Profile Image';
+      const label = isCert ? 'Astrologer Certificate & Award' : 'Identity & Govt KYC Document';
+      const badgeText = isCert ? 'Certificate Verified' : 'Aadhaar / PAN Verified';
 
       const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="400" viewBox="0 0 600 400">
   <defs>

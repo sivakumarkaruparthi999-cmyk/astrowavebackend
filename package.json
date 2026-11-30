@@ -6,7 +6,7 @@
   "main": "dist/server.js",
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "build": "tsc && cp src/migrations/*.sql dist/migrations/ 2>/dev/null || true",
+    "build": "tsc && cp src/migrations/*.sql dist/migrations/ 2>/dev/null && mkdir -p dist/assets/avatars && cp -r src/assets/avatars/* dist/assets/avatars/ 2>/dev/null || true",
     "prestart": "node dist/migrations/migrate.js && node dist/scripts/create-admin.js",
     "start": "node dist/server.js",
     "migrate": "tsx src/migrations/migrate.ts",
