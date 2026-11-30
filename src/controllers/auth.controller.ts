@@ -203,12 +203,17 @@ export class AuthController {
       const normalizedEmail = email ? String(email).trim().toLowerCase() : null;
       const normalizedPhone = phone ? String(phone).trim() : null;
 
+      // Extract raw 10-digit phone number if phone or email field contains a phone number
+      const phoneCandidate = normalizedPhone || (normalizedEmail && /^\+?[0-9]{10,13}$/.test(normalizedEmail) ? normalizedEmail : null);
+      const rawDigits = phoneCandidate ? phoneCandidate.replace(/\D/g, '').slice(-10) : null;
+
       const user = await queryPostgresSingle(
-        `SELECT u.id, u.email, u.phone, u.password_hash, u.role, u.status, p.full_name, p.avatar_url
+        `SELECT u.id, u.email, u.phone, u.password_hash, u.role, u.status, u.is_verified, p.full_name, p.avatar_url
          FROM users u
          LEFT JOIN profiles p ON u.id = p.id
-         WHERE (u.email IS NOT NULL AND LOWER(TRIM(u.email)) = $1) OR (u.phone IS NOT NULL AND u.phone = $2)`,
-        [normalizedEmail, normalizedPhone]
+         WHERE (u.email IS NOT NULL AND LOWER(TRIM(u.email)) = $1)
+            OR (u.phone IS NOT NULL AND (u.phone = $2 OR ($3::text IS NOT NULL AND LENGTH($3::text) = 10 AND u.phone LIKE '%' || $3)))`,
+        [normalizedEmail, phoneCandidate || normalizedPhone, rawDigits]
       );
 
       // Safe non-secret diagnostic logging (OPS-01)
@@ -301,6 +306,28 @@ export class AuthController {
         maxAge: 30 * 60 * 1000,
       });
 
+      let astrologerProfile = null;
+      let astrologerApplication = null;
+      if (finalUser.role === 'astrologer') {
+        astrologerProfile = await queryPostgresSingle(
+          `SELECT * FROM astrologer_profiles WHERE id = $1`,
+          [finalUser.id]
+        );
+        astrologerApplication = await queryPostgresSingle(
+          `SELECT id, application_id, status, rejection_reason, submitted_at, reviewed_at, approved_at, rejected_at
+           FROM astrologer_applications
+           WHERE user_id = $1 OR (email IS NOT NULL AND LOWER(email) = $2) OR (phone IS NOT NULL AND (phone = $3 OR ($4::text IS NOT NULL AND LENGTH($4::text) = 10 AND phone LIKE '%' || $4)))
+           ORDER BY created_at DESC LIMIT 1`,
+          [finalUser.id, finalUser.email ? finalUser.email.toLowerCase() : '', finalUser.phone || '', rawDigits || '']
+        );
+      }
+
+      const isVerifiedStatus = Boolean(
+        finalUser.is_verified ||
+        (astrologerProfile && (astrologerProfile.is_verified || astrologerProfile.verification_status === 'approved')) ||
+        (astrologerApplication && astrologerApplication.status === 'APPROVED')
+      );
+
       res.status(200).json({
         success: true,
         message: 'Login successful',
@@ -314,6 +341,12 @@ export class AuthController {
             full_name: finalUser.full_name,
             avatarUrl: finalUser.avatar_url,
             avatar_url: finalUser.avatar_url,
+            is_verified: isVerifiedStatus,
+            isVerified: isVerifiedStatus,
+            verification_status: isVerifiedStatus ? 'approved' : (astrologerApplication?.status === 'REJECTED' ? 'rejected' : 'pending'),
+            verificationStatus: isVerifiedStatus ? 'approved' : (astrologerApplication?.status === 'REJECTED' ? 'rejected' : 'pending'),
+            astrologerProfile,
+            astrologerApplication,
           },
           accessToken,
           refreshToken,
@@ -758,12 +791,26 @@ export class AuthController {
       }
 
       let astrologerProfile = null;
+      let astrologerApplication = null;
       if (user.role === 'astrologer') {
         astrologerProfile = await queryPostgresSingle(
           `SELECT * FROM astrologer_profiles WHERE id = $1`,
           [userId]
         );
+        astrologerApplication = await queryPostgresSingle(
+          `SELECT id, application_id, status, rejection_reason, submitted_at, reviewed_at, approved_at, rejected_at
+           FROM astrologer_applications
+           WHERE user_id = $1 OR (email IS NOT NULL AND LOWER(email) = $2) OR (phone IS NOT NULL AND (phone = $3 OR ($4::text IS NOT NULL AND LENGTH($4::text) = 10 AND phone LIKE '%' || $4)))
+           ORDER BY created_at DESC LIMIT 1`,
+          [userId, user.email ? user.email.toLowerCase() : '', user.phone || '', user.phone ? user.phone.replace(/\D/g, '').slice(-10) : '']
+        );
       }
+
+      const isVerifiedStatus = Boolean(
+        user.is_verified ||
+        (astrologerProfile && (astrologerProfile.is_verified || astrologerProfile.verification_status === 'approved')) ||
+        (astrologerApplication && astrologerApplication.status === 'APPROVED')
+      );
 
       res.status(200).json({
         success: true,
@@ -772,9 +819,13 @@ export class AuthController {
           fullName: user.full_name,
           avatarUrl: user.avatar_url,
           walletBalance: user.wallet_balance,
-          isVerified: user.is_verified,
+          is_verified: isVerifiedStatus,
+          isVerified: isVerifiedStatus,
+          verification_status: isVerifiedStatus ? 'approved' : (astrologerApplication?.status === 'REJECTED' ? 'rejected' : 'pending'),
+          verificationStatus: isVerifiedStatus ? 'approved' : (astrologerApplication?.status === 'REJECTED' ? 'rejected' : 'pending'),
           createdAt: user.created_at,
           astrologerProfile,
+          astrologerApplication,
         },
       });
     } catch (err) {

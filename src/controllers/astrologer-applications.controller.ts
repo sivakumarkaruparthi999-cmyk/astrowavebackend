@@ -4,7 +4,7 @@ import path from 'path';
 import { queryPostgres, queryPostgresSingle } from '../config/db.js';
 import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { StorageService } from '../services/storage.service.js';
-import { hashPassword } from '../auth/jwt.js';
+import { hashPassword, hashToken, signAccessToken, signRefreshToken } from '../auth/jwt.js';
 import { getSocketServer } from '../websocket/socket.server.js';
 
 function generateApplicationId(): string {
@@ -185,6 +185,15 @@ export class AstrologerApplicationsController {
           ]
         );
       } else {
+        // If password provided in registration, update password hash so applicant can log in immediately with new credentials
+        if (password && String(password).trim().length >= 6) {
+          const newPasswordHash = await hashPassword(String(password).trim());
+          await queryPostgres(
+            `UPDATE users SET password_hash = $1, role = 'astrologer', status = 'active' WHERE id = $2`,
+            [newPasswordHash, userId]
+          );
+        }
+
         // Update user profile photo & name if available
         await queryPostgres(
           `INSERT INTO profiles (id, full_name, avatar_url, updated_at)
@@ -295,6 +304,17 @@ export class AstrologerApplicationsController {
         console.warn('[AstrologerApplications] Admin notification warning:', notifErr);
       }
 
+      // Issue JWT tokens so the newly registered astrologer can log in immediately
+      const tokenPayload = { userId: userId, email: cleanEmail, role: 'astrologer' };
+      const accessToken = signAccessToken(tokenPayload);
+      const refreshToken = signRefreshToken(tokenPayload);
+
+      await queryPostgres(
+        `INSERT INTO refresh_tokens (user_id, token_hash, expires_at)
+         VALUES ($1, $2, NOW() + INTERVAL '30 days')`,
+        [userId, hashToken(refreshToken)]
+      );
+
       res.status(201).json({
         success: true,
         message: 'Application submitted successfully and is now under review',
@@ -307,6 +327,28 @@ export class AstrologerApplicationsController {
           displayName: newApp.display_name,
           email: newApp.email,
           phone: newApp.phone,
+          accessToken,
+          refreshToken,
+          user: {
+            id: userId,
+            email: cleanEmail,
+            phone: cleanPhone,
+            role: 'astrologer',
+            fullName: cleanFullName,
+            full_name: cleanFullName,
+            avatarUrl: savedPhotoUrl,
+            avatar_url: savedPhotoUrl,
+            is_verified: false,
+            isVerified: false,
+            verification_status: 'pending',
+            verificationStatus: 'pending',
+            astrologerApplication: {
+              id: newApp.id,
+              application_id: newApp.application_id,
+              status: newApp.status,
+              submitted_at: newApp.submitted_at,
+            },
+          },
         },
       });
     } catch (err: any) {
