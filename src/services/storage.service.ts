@@ -3,6 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
+import { queryPostgres, queryPostgresSingle } from '../config/db.js';
 
 dotenv.config();
 
@@ -193,13 +194,53 @@ export class StorageService {
     const cleanData = base64Data.replace(/^data:[^;]+;base64,/, '');
     const buffer = Buffer.from(cleanData, 'base64');
     
-    // Check size cap (10MB max for base64)
-    if (buffer.length > 10 * 1024 * 1024) {
-      throw new Error('Base64 file payload exceeds 10MB limit');
+    // Check size cap (15MB max for base64)
+    if (buffer.length > 15 * 1024 * 1024) {
+      throw new Error('Base64 file payload exceeds 15MB limit');
     }
 
+    // 1. Write to local disk cache
     await fs.promises.writeFile(filePath, buffer);
+
+    // 2. Detect MIME type
+    let mimeType = 'application/octet-stream';
+    const mimeMatch = base64Data.match(/^data:([^;]+);base64,/);
+    if (mimeMatch) {
+      mimeType = mimeMatch[1];
+    } else {
+      const ext = path.extname(safeName).toLowerCase();
+      if (ext === '.jpg' || ext === '.jpeg') mimeType = 'image/jpeg';
+      else if (ext === '.png') mimeType = 'image/png';
+      else if (ext === '.webp') mimeType = 'image/webp';
+      else if (ext === '.pdf') mimeType = 'application/pdf';
+    }
+
+    // 3. Persist file to PostgreSQL to survive Railway container redeployments
+    try {
+      await queryPostgres(
+        `INSERT INTO uploaded_files (filename, subfolder, mime_type, content, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, NOW(), NOW())
+         ON CONFLICT (filename) DO UPDATE SET content = EXCLUDED.content, mime_type = EXCLUDED.mime_type, updated_at = NOW()`,
+        [safeName, subfolder, mimeType, base64Data]
+      );
+    } catch (dbErr) {
+      console.warn('[StorageService] Notice: uploaded_files DB persist skipped or table initializing:', (dbErr as Error).message);
+    }
+
     return `${BASE_URL}/uploads/${subfolder}/${safeName}`;
+  }
+
+  static async getFileFromDb(filename: string): Promise<{ mime_type: string; content: string; subfolder: string } | null> {
+    try {
+      const safeName = path.basename(filename);
+      const row = await queryPostgresSingle(
+        `SELECT mime_type, content, subfolder FROM uploaded_files WHERE filename = $1`,
+        [safeName]
+      );
+      return row || null;
+    } catch (err) {
+      return null;
+    }
   }
 
   static async saveRecordingBuffer(filename: string, buffer: Buffer): Promise<string> {

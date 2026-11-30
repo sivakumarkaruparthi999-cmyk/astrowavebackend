@@ -45,6 +45,7 @@ export async function runMigrations(closePool: boolean = true) {
       '016_astrologer_chat_and_call_channels.sql',
       '017_chat_messages_and_call_recordings.sql',
       '018_astrologer_verification_applications.sql',
+      '019_persistent_uploaded_files.sql',
     ];
 
     let appliedCount = 0;

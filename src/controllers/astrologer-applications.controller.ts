@@ -102,13 +102,18 @@ export class AstrologerApplicationsController {
         savedPhotoUrl = await StorageService.saveBase64File('avatars', photoFilename, profilePhoto);
       }
 
-      // Save any certificates/documents if base64
+      // Save any certificates/documents if base64 with accurate file extensions and persistent storage
       const savedCertificates: string[] = [];
       if (Array.isArray(certificates)) {
         for (let i = 0; i < certificates.length; i++) {
           const doc = certificates[i];
           if (typeof doc === 'string' && doc.startsWith('data:')) {
-            const docName = `cert_${Date.now()}_${i}.pdf`;
+            let ext = '.pdf';
+            if (doc.startsWith('data:image/jpeg') || doc.startsWith('data:image/jpg')) ext = '.jpg';
+            else if (doc.startsWith('data:image/png')) ext = '.png';
+            else if (doc.startsWith('data:image/webp')) ext = '.webp';
+            else if (doc.startsWith('data:application/pdf')) ext = '.pdf';
+            const docName = `cert_${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${i}${ext}`;
             const docUrl = await StorageService.saveBase64File('documents', docName, doc);
             savedCertificates.push(docUrl);
           } else if (typeof doc === 'string') {
@@ -122,7 +127,12 @@ export class AstrologerApplicationsController {
         for (let i = 0; i < documents.length; i++) {
           const doc = documents[i];
           if (typeof doc === 'string' && doc.startsWith('data:')) {
-            const docName = `doc_${Date.now()}_${i}.pdf`;
+            let ext = '.pdf';
+            if (doc.startsWith('data:image/jpeg') || doc.startsWith('data:image/jpg')) ext = '.jpg';
+            else if (doc.startsWith('data:image/png')) ext = '.png';
+            else if (doc.startsWith('data:image/webp')) ext = '.webp';
+            else if (doc.startsWith('data:application/pdf')) ext = '.pdf';
+            const docName = `doc_${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${i}${ext}`;
             const docUrl = await StorageService.saveBase64File('documents', docName, doc);
             savedDocuments.push(docUrl);
           } else if (typeof doc === 'string') {
