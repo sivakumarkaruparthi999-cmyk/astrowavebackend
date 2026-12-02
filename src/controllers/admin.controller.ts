@@ -229,7 +229,7 @@ export class AdminController {
   static async listAstrologers(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const astrologers = await queryPostgres(`
-        SELECT u.id, u.email, u.phone, u.status, ap.display_name, ap.experience_years,
+        SELECT u.id, u.email, u.phone, u.status, ap.display_name, ap.bio, ap.experience_years,
                ap.hourly_rate, ap.per_minute_rate, ap.call_per_minute_rate, ap.is_muhurat_eligible,
                ap.is_chat_enabled, ap.is_call_enabled,
                ap.is_verified, ap.verification_status,
@@ -425,7 +425,7 @@ export class AdminController {
       const { id } = req.params;
       const {
         isVerified,
-        status = 'approved',
+        status,
         chatRate,
         callRate,
         perMinuteRate,
@@ -434,23 +434,47 @@ export class AdminController {
         isCallEnabled,
         avatarUrl,
         profilePhoto,
+        removePhoto,
+        displayName,
+        bio,
+        experienceYears,
       } = req.body;
-      const verifiedBool = isVerified ?? (status === 'approved');
 
-      // Process uploaded avatar photo if provided
-      let resolvedPhoto = avatarUrl || profilePhoto;
-      if (resolvedPhoto && typeof resolvedPhoto === 'string' && resolvedPhoto.startsWith('data:image/')) {
-        try {
+      const hasVerificationChange = isVerified !== undefined || status !== undefined;
+      const verifiedBool = hasVerificationChange
+        ? isVerified !== undefined
+          ? Boolean(isVerified)
+          : status === 'approved'
+        : null;
+      const statusParam = status !== undefined ? status : isVerified !== undefined ? (Boolean(isVerified) ? 'approved' : 'pending') : null;
+
+      // Process uploaded avatar photo if provided, or remove photo if requested
+      let resolvedPhoto: string | null | undefined = avatarUrl ?? profilePhoto;
+      let finalAvatarUrl: string | null | undefined = undefined;
+
+      if (removePhoto === true) {
+        await queryPostgres(
+          `INSERT INTO profiles (id, avatar_url, updated_at)
+           VALUES ($1, NULL, NOW())
+           ON CONFLICT (id) DO UPDATE SET avatar_url = NULL, updated_at = NOW()`,
+          [id]
+        );
+        await queryPostgres(
+          `UPDATE astrologer_applications
+           SET profile_photo = NULL, updated_at = NOW()
+           WHERE user_id = $1`,
+          [id]
+        );
+        finalAvatarUrl = null;
+      } else if (resolvedPhoto && typeof resolvedPhoto === 'string') {
+        if (resolvedPhoto.startsWith('data:image/')) {
           const extMatch = resolvedPhoto.match(/^data:image\/(\w+);base64,/);
           const ext = extMatch ? `.${extMatch[1] === 'jpeg' ? 'jpg' : extMatch[1]}` : '.jpg';
           const filename = `astro_admin_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
           resolvedPhoto = await StorageService.saveBase64File('avatars', filename, resolvedPhoto);
-        } catch (photoErr) {
-          console.warn('[AdminController] Failed to persist astrologer avatar photo:', photoErr);
         }
-      }
+        finalAvatarUrl = resolvedPhoto;
 
-      if (resolvedPhoto) {
         await queryPostgres(
           `INSERT INTO profiles (id, avatar_url, updated_at)
            VALUES ($1, $2, NOW())
@@ -470,37 +494,67 @@ export class AdminController {
       const muhuratBool = isMuhuratEligible !== undefined ? Boolean(isMuhuratEligible) : null;
       const chatBool = isChatEnabled !== undefined ? Boolean(isChatEnabled) : null;
       const callBool = isCallEnabled !== undefined ? Boolean(isCallEnabled) : null;
+      const expNum = experienceYears !== undefined && experienceYears !== null && experienceYears !== '' ? Number(experienceYears) : null;
 
       await queryPostgres(
         `UPDATE astrologer_profiles
-         SET is_verified = $1,
-             verification_status = $2,
+         SET is_verified = COALESCE($1, is_verified),
+             verification_status = COALESCE($2, verification_status),
              per_minute_rate = COALESCE($4, per_minute_rate),
              call_per_minute_rate = COALESCE($5, call_per_minute_rate),
              is_muhurat_eligible = COALESCE($6, is_muhurat_eligible),
              is_chat_enabled = COALESCE($7, is_chat_enabled),
              is_call_enabled = COALESCE($8, is_call_enabled),
+             display_name = COALESCE($9, display_name),
+             bio = COALESCE($10, bio),
+             experience_years = COALESCE($11, experience_years),
              updated_at = NOW()
          WHERE id = $3`,
-        [verifiedBool, status, id, chatPrice, callPrice, muhuratBool, chatBool, callBool]
+        [verifiedBool, statusParam, id, chatPrice, callPrice, muhuratBool, chatBool, callBool, displayName ?? null, bio ?? null, expNum]
       );
 
-      await queryPostgres(
-        `UPDATE users
-         SET is_verified = $1, updated_at = NOW()
-         WHERE id = $2`,
-        [verifiedBool, id]
-      );
+      if (displayName) {
+        await queryPostgres(
+          `INSERT INTO profiles (id, full_name, updated_at)
+           VALUES ($1, $2, NOW())
+           ON CONFLICT (id) DO UPDATE SET full_name = COALESCE(EXCLUDED.full_name, profiles.full_name), updated_at = NOW()`,
+          [id, displayName]
+        );
+        await queryPostgres(
+          `UPDATE astrologer_applications SET display_name = $1, updated_at = NOW() WHERE user_id = $2`,
+          [displayName, id]
+        );
+      }
+
+      if (bio !== undefined || expNum !== null) {
+        await queryPostgres(
+          `UPDATE astrologer_applications
+           SET bio = COALESCE($1, bio),
+               years_of_experience = COALESCE($2, years_of_experience),
+               updated_at = NOW()
+           WHERE user_id = $3`,
+          [bio ?? null, expNum, id]
+        );
+      }
+
+      if (verifiedBool !== null) {
+        await queryPostgres(
+          `UPDATE users
+           SET is_verified = $1, updated_at = NOW()
+           WHERE id = $2`,
+          [verifiedBool, id]
+        );
+      }
 
       // Audit log
       await queryPostgres(
         `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
          VALUES ($1, 'admin_verify_astrologer', 'astrologer_profile', $2, $3)`,
-        [req.user?.userId, id, JSON.stringify({ isVerified: verifiedBool, status, chatPrice, callPrice, isMuhuratEligible: muhuratBool, isChatEnabled: chatBool, isCallEnabled: callBool })]
+        [req.user?.userId, id, JSON.stringify({ isVerified: verifiedBool, status: statusParam, chatPrice, callPrice, isMuhuratEligible: muhuratBool, isChatEnabled: chatBool, isCallEnabled: callBool, updatedPhoto: finalAvatarUrl !== undefined, displayName, experienceYears: expNum })]
       );
 
       // If approved or verified, send notification to the astrologer
-      if (verifiedBool) {
+      if (verifiedBool === true) {
         try {
           const notifTitle = 'Profile Verified! 🎉';
           const notifBody = 'Congratulations! Your AstroWave Astrologer profile has been verified by Admin. You are now active and visible to seekers.';
@@ -531,7 +585,17 @@ export class AdminController {
         }
       }
 
-      res.status(200).json({ success: true, message: 'Astrologer verification and rate settings updated' });
+      res.status(200).json({
+        success: true,
+        message: 'Astrologer profile and settings updated',
+        data: {
+          id,
+          ...(finalAvatarUrl !== undefined ? { avatarUrl: finalAvatarUrl } : {}),
+          ...(displayName ? { displayName } : {}),
+          ...(bio !== undefined ? { bio } : {}),
+          ...(expNum !== null ? { experienceYears: expNum } : {}),
+        },
+      });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
     }

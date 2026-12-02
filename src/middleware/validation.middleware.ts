@@ -200,6 +200,11 @@ export const adminVerifyAstrologerSchema = z
     isMuhuratEligible: z.boolean().optional(),
     isChatEnabled: z.boolean().optional(),
     isCallEnabled: z.boolean().optional(),
-    avatarUrl: z.string().optional(),
-    profilePhoto: z.string().optional(),
-  });
+    avatarUrl: z.string().nullable().optional(),
+    profilePhoto: z.string().nullable().optional(),
+    removePhoto: z.boolean().optional(),
+    displayName: z.string().min(1).max(100).optional(),
+    bio: z.string().max(2000).optional(),
+    experienceYears: z.coerce.number().min(0).max(100).optional(),
+  })
+  .passthrough();

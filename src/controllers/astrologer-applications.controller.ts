@@ -913,10 +913,12 @@ export class AstrologerApplicationsController {
       const adminId = req.user?.userId;
       const {
         displayName,
+        fullName,
         bio,
         skills,
         languages,
         yearsOfExperience,
+        experienceYears,
         specializations,
         location,
         chatRate,
@@ -925,6 +927,7 @@ export class AstrologerApplicationsController {
         isChatEnabled,
         isCallEnabled,
         profilePhoto,
+        removePhoto,
       } = req.body;
 
       const app = await queryPostgresSingle(
@@ -937,13 +940,23 @@ export class AstrologerApplicationsController {
         return;
       }
 
-      // Handle photo update if base64
-      let savedPhotoUrl = app.profile_photo;
-      if (profilePhoto && profilePhoto.startsWith('data:image/')) {
-        const photoFilename = `astro_app_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.jpg`;
-        savedPhotoUrl = await StorageService.saveBase64File('avatars', photoFilename, profilePhoto);
+      const resolvedExp = yearsOfExperience ?? experienceYears;
+
+      // Handle photo update or removal
+      let savedPhotoUrl: string | null = app.profile_photo;
+      let clearPhoto = false;
+      if (removePhoto === true) {
+        savedPhotoUrl = null;
+        clearPhoto = true;
       } else if (profilePhoto && typeof profilePhoto === 'string') {
-        savedPhotoUrl = profilePhoto;
+        if (profilePhoto.startsWith('data:image/')) {
+          const extMatch = profilePhoto.match(/^data:image\/(\w+);base64,/);
+          const ext = extMatch ? `.${extMatch[1] === 'jpeg' ? 'jpg' : extMatch[1]}` : '.jpg';
+          const photoFilename = `astro_app_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+          savedPhotoUrl = await StorageService.saveBase64File('avatars', photoFilename, profilePhoto);
+        } else {
+          savedPhotoUrl = profilePhoto;
+        }
       }
 
       const skillsArray = skills ? (Array.isArray(skills) ? skills : [skills]) : app.skills;
@@ -952,31 +965,42 @@ export class AstrologerApplicationsController {
       const updatedApp = await queryPostgresSingle(
         `UPDATE astrologer_applications
          SET display_name = COALESCE($1, display_name),
-             bio = COALESCE($2, bio),
-             skills = COALESCE($3, skills),
-             languages = COALESCE($4, languages),
-             years_of_experience = COALESCE($5, years_of_experience),
-             specializations = COALESCE($6, specializations),
-             location = COALESCE($7, location),
-             profile_photo = COALESCE($8, profile_photo),
+             full_name = COALESCE($2, full_name),
+             bio = COALESCE($3, bio),
+             skills = COALESCE($4, skills),
+             languages = COALESCE($5, languages),
+             years_of_experience = COALESCE($6, years_of_experience),
+             specializations = COALESCE($7, specializations),
+             location = COALESCE($8, location),
+             profile_photo = CASE WHEN $10 THEN NULL ELSE COALESCE($9, profile_photo) END,
              updated_at = NOW()
-         WHERE id = $9
+         WHERE id = $11
          RETURNING *`,
         [
-          displayName,
-          bio,
+          displayName ?? null,
+          fullName ?? null,
+          bio ?? null,
           skillsArray,
           languagesArray,
-          yearsOfExperience !== undefined ? Number(yearsOfExperience) : null,
-          specializations,
-          location,
+          resolvedExp !== undefined && resolvedExp !== '' ? Number(resolvedExp) : null,
+          specializations ?? null,
+          location ?? null,
           savedPhotoUrl,
+          clearPhoto,
           app.id,
         ]
       );
 
       // If user profile is linked, sync public astrologer profile
       if (app.user_id) {
+        const specsArray: string[] | null = Array.isArray(specializations)
+          ? specializations
+          : typeof specializations === 'string' && specializations.trim()
+          ? specializations.split(',').map((s: string) => s.trim()).filter(Boolean)
+          : skills
+          ? skillsArray
+          : null;
+
         await queryPostgres(
           `UPDATE astrologer_profiles
            SET display_name = COALESCE($1, display_name),
@@ -992,11 +1016,11 @@ export class AstrologerApplicationsController {
                updated_at = NOW()
            WHERE id = $11`,
           [
-            displayName,
-            bio,
-            specializations || skillsArray.join(', '),
-            yearsOfExperience !== undefined ? Number(yearsOfExperience) : null,
-            languagesArray,
+            displayName ?? null,
+            bio ?? null,
+            specsArray,
+            resolvedExp !== undefined && resolvedExp !== '' ? Number(resolvedExp) : null,
+            languages ? languagesArray : null,
             chatRate !== undefined && chatRate !== '' ? Number(chatRate) : null,
             callRate !== undefined && callRate !== '' ? Number(callRate) : null,
             isMuhuratEligible !== undefined ? Boolean(isMuhuratEligible) : null,
@@ -1006,11 +1030,18 @@ export class AstrologerApplicationsController {
           ]
         );
 
-        if (savedPhotoUrl) {
-          await queryPostgres('UPDATE profiles SET avatar_url = $1, updated_at = NOW() WHERE id = $2', [
-            savedPhotoUrl,
-            app.user_id,
-          ]);
+        if (clearPhoto) {
+          await queryPostgres('UPDATE profiles SET avatar_url = NULL, updated_at = NOW() WHERE id = $1', [app.user_id]);
+        } else if (savedPhotoUrl || fullName || displayName) {
+          await queryPostgres(
+            `INSERT INTO profiles (id, full_name, avatar_url, updated_at)
+             VALUES ($1, $2, $3, NOW())
+             ON CONFLICT (id) DO UPDATE SET
+               full_name = COALESCE(EXCLUDED.full_name, profiles.full_name),
+               avatar_url = COALESCE(EXCLUDED.avatar_url, profiles.avatar_url),
+               updated_at = NOW()`,
+            [app.user_id, fullName || displayName || null, savedPhotoUrl]
+          );
         }
       }
 
