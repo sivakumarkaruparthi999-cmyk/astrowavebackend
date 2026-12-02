@@ -13,6 +13,13 @@ function generateApplicationId(): string {
   return `AW-ASTRO-${year}-${randomHex}`;
 }
 
+function detectDocExtension(dataUrl: string): string {
+  if (dataUrl.startsWith('data:image/jpeg') || dataUrl.startsWith('data:image/jpg')) return '.jpg';
+  if (dataUrl.startsWith('data:image/png')) return '.png';
+  if (dataUrl.startsWith('data:image/webp')) return '.webp';
+  return '.pdf';
+}
+
 export class AstrologerApplicationsController {
   /**
    * Public: Submit a new Astrologer / Vendor verification application
@@ -36,7 +43,16 @@ export class AstrologerApplicationsController {
         location,
         introVideo,
         certificates,
+        certificateNames,
         documents,
+        documentNames,
+        aadhaarNumber,
+        panNumber,
+        bankName,
+        accountHolderName,
+        accountNumber,
+        ifscCode,
+        upiId,
         isConfirmed,
         password,
       } = req.body;
@@ -64,6 +80,75 @@ export class AstrologerApplicationsController {
 
       if (!displayName || typeof displayName !== 'string' || !displayName.trim()) {
         res.status(400).json({ success: false, error: 'Display name in app is required' });
+        return;
+      }
+
+      // Mandatory KYC & Identity Validations
+      const cleanAadhaar = typeof aadhaarNumber === 'string' ? aadhaarNumber.replace(/[\s-]+/g, '') : '';
+      if (!/^\d{12}$/.test(cleanAadhaar)) {
+        res.status(400).json({ success: false, error: 'Valid 12-digit Aadhaar number is mandatory' });
+        return;
+      }
+
+      const cleanPan = typeof panNumber === 'string' ? panNumber.trim().toUpperCase() : '';
+      if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(cleanPan)) {
+        res.status(400).json({ success: false, error: 'Valid 10-character PAN number (e.g. ABCDE1234F) is mandatory' });
+        return;
+      }
+
+      if (!Array.isArray(documents) || documents.length === 0) {
+        res.status(400).json({ success: false, error: 'At least one KYC document (Aadhaar / PAN copy) with a document name is mandatory' });
+        return;
+      }
+
+      // Extract document items & validate mandatory document names
+      const parsedDocuments: Array<{ name: string; data: string }> = [];
+      for (let i = 0; i < documents.length; i++) {
+        const item = documents[i];
+        const rawData = typeof item === 'string' ? item : item?.dataUrl || item?.url || '';
+        const providedName =
+          (Array.isArray(documentNames) && typeof documentNames[i] === 'string' ? documentNames[i].trim() : '') ||
+          (typeof item === 'object' && item?.name ? String(item.name).trim() : '');
+        if (!rawData) continue;
+        if (!providedName) {
+          res.status(400).json({
+            success: false,
+            error: `Document name is mandatory for uploaded document #${i + 1}`,
+          });
+          return;
+        }
+        parsedDocuments.push({ name: providedName, data: rawData });
+      }
+
+      if (parsedDocuments.length === 0) {
+        res.status(400).json({ success: false, error: 'At least one valid KYC document with document name is required' });
+        return;
+      }
+
+      // Mandatory Bank Details Validations
+      const cleanBankName = typeof bankName === 'string' ? bankName.trim() : '';
+      const cleanHolderName = typeof accountHolderName === 'string' ? accountHolderName.trim() : '';
+      const cleanAccountNumber = typeof accountNumber === 'string' ? accountNumber.replace(/\s+/g, '') : '';
+      const cleanIfsc = typeof ifscCode === 'string' ? ifscCode.trim().toUpperCase() : '';
+      const cleanUpi = typeof upiId === 'string' && upiId.trim() ? upiId.trim() : null;
+
+      if (!cleanBankName) {
+        res.status(400).json({ success: false, error: 'Bank name is mandatory' });
+        return;
+      }
+
+      if (!cleanHolderName) {
+        res.status(400).json({ success: false, error: 'Bank account holder name is mandatory' });
+        return;
+      }
+
+      if (!/^\d{6,20}$/.test(cleanAccountNumber)) {
+        res.status(400).json({ success: false, error: 'Valid bank account number (6-20 digits) is mandatory' });
+        return;
+      }
+
+      if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc)) {
+        res.status(400).json({ success: false, error: 'Valid 11-character IFSC code (e.g. SBIN0001234) is mandatory' });
         return;
       }
 
@@ -104,40 +189,44 @@ export class AstrologerApplicationsController {
 
       // Save any certificates/documents if base64 with accurate file extensions and persistent storage
       const savedCertificates: string[] = [];
+      const savedCertificateNames: string[] = [];
       if (Array.isArray(certificates)) {
         for (let i = 0; i < certificates.length; i++) {
-          const doc = certificates[i];
-          if (typeof doc === 'string' && doc.startsWith('data:')) {
-            let ext = '.pdf';
-            if (doc.startsWith('data:image/jpeg') || doc.startsWith('data:image/jpg')) ext = '.jpg';
-            else if (doc.startsWith('data:image/png')) ext = '.png';
-            else if (doc.startsWith('data:image/webp')) ext = '.webp';
-            else if (doc.startsWith('data:application/pdf')) ext = '.pdf';
+          const item = certificates[i];
+          const doc = typeof item === 'string' ? item : item?.dataUrl || item?.url || '';
+          const certLabel =
+            (Array.isArray(certificateNames) && typeof certificateNames[i] === 'string'
+              ? certificateNames[i].trim()
+              : '') ||
+            (typeof item === 'object' && item?.name ? String(item.name).trim() : '') ||
+            `Certificate ${i + 1}`;
+          if (!doc) continue;
+          if (doc.startsWith('data:')) {
+            const ext = detectDocExtension(doc);
             const docName = `cert_${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${i}${ext}`;
             const docUrl = await StorageService.saveBase64File('documents', docName, doc);
             savedCertificates.push(docUrl);
-          } else if (typeof doc === 'string') {
+            savedCertificateNames.push(certLabel);
+          } else {
             savedCertificates.push(doc);
+            savedCertificateNames.push(certLabel);
           }
         }
       }
 
       const savedDocuments: string[] = [];
-      if (Array.isArray(documents)) {
-        for (let i = 0; i < documents.length; i++) {
-          const doc = documents[i];
-          if (typeof doc === 'string' && doc.startsWith('data:')) {
-            let ext = '.pdf';
-            if (doc.startsWith('data:image/jpeg') || doc.startsWith('data:image/jpg')) ext = '.jpg';
-            else if (doc.startsWith('data:image/png')) ext = '.png';
-            else if (doc.startsWith('data:image/webp')) ext = '.webp';
-            else if (doc.startsWith('data:application/pdf')) ext = '.pdf';
-            const docName = `doc_${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${i}${ext}`;
-            const docUrl = await StorageService.saveBase64File('documents', docName, doc);
-            savedDocuments.push(docUrl);
-          } else if (typeof doc === 'string') {
-            savedDocuments.push(doc);
-          }
+      const savedDocumentNames: string[] = [];
+      for (let i = 0; i < parsedDocuments.length; i++) {
+        const { name: docLabel, data: doc } = parsedDocuments[i];
+        if (doc.startsWith('data:')) {
+          const ext = detectDocExtension(doc);
+          const docName = `doc_${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${i}${ext}`;
+          const docUrl = await StorageService.saveBase64File('documents', docName, doc);
+          savedDocuments.push(docUrl);
+          savedDocumentNames.push(docLabel);
+        } else {
+          savedDocuments.push(doc);
+          savedDocumentNames.push(docLabel);
         }
       }
 
@@ -232,12 +321,16 @@ export class AstrologerApplicationsController {
           application_id, user_id, full_name, phone, email, profile_photo, display_name,
           skills, other_skill, languages, other_language, years_of_experience,
           bio, specializations, consultation_experience, location, intro_video,
-          certificates, documents, status, submitted_at, updated_at
+          certificates, certificate_names, documents, document_names,
+          aadhaar_number, pan_number, bank_name, account_holder_name, account_number, ifsc_code, upi_id,
+          status, submitted_at, updated_at
         ) VALUES (
           $1, $2, $3, $4, $5, $6, $7,
           $8, $9, $10, $11, $12,
           $13, $14, $15, $16, $17,
-          $18, $19, 'SUBMITTED', NOW(), NOW()
+          $18, $19, $20, $21,
+          $22, $23, $24, $25, $26, $27, $28,
+          'SUBMITTED', NOW(), NOW()
         ) RETURNING *`,
         [
           applicationId,
@@ -258,9 +351,43 @@ export class AstrologerApplicationsController {
           location || null,
           introVideo || null,
           savedCertificates,
+          savedCertificateNames,
           savedDocuments,
+          savedDocumentNames,
+          cleanAadhaar,
+          cleanPan,
+          cleanBankName,
+          cleanHolderName,
+          cleanAccountNumber,
+          cleanIfsc,
+          cleanUpi,
         ]
       );
+
+      // Sync KYC documents & primary bank payout account for linked user
+      if (userId) {
+        try {
+          for (let i = 0; i < savedDocuments.length; i++) {
+            await queryPostgres(
+              `INSERT INTO astrologer_documents (astrologer_id, document_type, document_url, verification_status)
+               VALUES ($1, $2, $3, 'pending')`,
+              [userId, savedDocumentNames[i] || `Document ${i + 1}`, savedDocuments[i]]
+            );
+          }
+
+          await queryPostgres(
+            `UPDATE payout_accounts SET is_primary = false WHERE provider_id = $1`,
+            [userId]
+          );
+          await queryPostgres(
+            `INSERT INTO payout_accounts (provider_id, account_type, account_holder_name, bank_name, account_number, ifsc_code, upi_id, is_primary, is_verified)
+             VALUES ($1, 'bank_account', $2, $3, $4, $5, $6, true, false)`,
+            [userId, cleanHolderName, cleanBankName, cleanAccountNumber, cleanIfsc, cleanUpi]
+          );
+        } catch (syncErr) {
+          console.warn('[AstrologerApplications.submitApplication] Notice syncing payout/docs:', syncErr);
+        }
+      }
 
       // Log initial status
       await queryPostgres(
@@ -461,8 +588,9 @@ export class AstrologerApplicationsController {
         SELECT id, application_id, user_id, full_name, phone, email, profile_photo,
                display_name, skills, other_skill, languages, other_language,
                years_of_experience, bio, specializations, consultation_experience,
-               location, intro_video, certificates, documents, status,
-               rejection_reason, submitted_at, reviewed_at, approved_at, rejected_at,
+               location, intro_video, certificates, certificate_names, documents, document_names,
+               aadhaar_number, pan_number, bank_name, account_holder_name, account_number, ifsc_code, upi_id,
+               status, rejection_reason, submitted_at, reviewed_at, approved_at, rejected_at,
                created_at, updated_at
         FROM astrologer_applications
         WHERE 1=1 ${statusCondition} ${searchCondition}
@@ -928,6 +1056,14 @@ export class AstrologerApplicationsController {
         isCallEnabled,
         profilePhoto,
         removePhoto,
+        aadhaarNumber,
+        panNumber,
+        bankName,
+        accountHolderName,
+        accountNumber,
+        ifscCode,
+        upiId,
+        documentNames,
       } = req.body;
 
       const app = await queryPostgresSingle(
@@ -973,6 +1109,14 @@ export class AstrologerApplicationsController {
              specializations = COALESCE($7, specializations),
              location = COALESCE($8, location),
              profile_photo = CASE WHEN $10 THEN NULL ELSE COALESCE($9, profile_photo) END,
+             aadhaar_number = COALESCE($12, aadhaar_number),
+             pan_number = COALESCE($13, pan_number),
+             bank_name = COALESCE($14, bank_name),
+             account_holder_name = COALESCE($15, account_holder_name),
+             account_number = COALESCE($16, account_number),
+             ifsc_code = COALESCE($17, ifsc_code),
+             upi_id = COALESCE($18, upi_id),
+             document_names = COALESCE($19, document_names),
              updated_at = NOW()
          WHERE id = $11
          RETURNING *`,
@@ -988,6 +1132,14 @@ export class AstrologerApplicationsController {
           savedPhotoUrl,
           clearPhoto,
           app.id,
+          aadhaarNumber ? String(aadhaarNumber).replace(/[\s-]+/g, '') : null,
+          panNumber ? String(panNumber).trim().toUpperCase() : null,
+          bankName ? String(bankName).trim() : null,
+          accountHolderName ? String(accountHolderName).trim() : null,
+          accountNumber ? String(accountNumber).replace(/\s+/g, '') : null,
+          ifscCode ? String(ifscCode).trim().toUpperCase() : null,
+          upiId !== undefined ? (upiId ? String(upiId).trim() : null) : null,
+          Array.isArray(documentNames) ? documentNames : null,
         ]
       );
 

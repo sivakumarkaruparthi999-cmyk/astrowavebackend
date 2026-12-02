@@ -235,6 +235,16 @@ export class AdminController {
                ap.is_verified, ap.verification_status,
                ap.is_online, ap.is_busy, ap.rating, ap.total_reviews, ap.total_consultations,
                ap.languages, ap.specializations, p.avatar_url, ap.created_at,
+               app.aadhaar_number, app.pan_number,
+               app.documents AS application_documents,
+               app.document_names AS application_document_names,
+               app.certificates AS application_certificates,
+               app.certificate_names AS application_certificate_names,
+               COALESCE(pa.bank_name, app.bank_name) AS bank_name,
+               COALESCE(pa.account_holder_name, app.account_holder_name) AS account_holder_name,
+               COALESCE(pa.account_number, app.account_number) AS account_number,
+               COALESCE(pa.ifsc_code, app.ifsc_code) AS ifsc_code,
+               COALESCE(pa.upi_id, app.upi_id) AS upi_id,
                GREATEST(
                  COALESCE(pe.total_earned, 0),
                  COALESCE((SELECT SUM(c.astrologer_earnings) FROM consultations c WHERE c.astrologer_id = u.id AND c.state = 'ENDED'), 0)
@@ -248,6 +258,21 @@ export class AdminController {
         JOIN astrologer_profiles ap ON u.id = ap.id
         LEFT JOIN profiles p ON u.id = p.id
         LEFT JOIN provider_earnings pe ON u.id = pe.provider_id
+        LEFT JOIN LATERAL (
+          SELECT aadhaar_number, pan_number, documents, document_names, certificates, certificate_names,
+                 bank_name, account_holder_name, account_number, ifsc_code, upi_id
+          FROM astrologer_applications
+          WHERE user_id = u.id
+          ORDER BY created_at DESC
+          LIMIT 1
+        ) app ON true
+        LEFT JOIN LATERAL (
+          SELECT bank_name, account_holder_name, account_number, ifsc_code, upi_id
+          FROM payout_accounts
+          WHERE provider_id = u.id
+          ORDER BY is_primary DESC, created_at DESC
+          LIMIT 1
+        ) pa ON true
         WHERE u.status != 'deleted'
         ORDER BY ap.is_verified ASC, ap.created_at DESC
       `);

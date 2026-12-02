@@ -100,7 +100,7 @@ export class PayoutsController {
   static async addAccount(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const providerId = req.user?.userId;
-      const { accountType, accountHolderName, accountNumber, ifscCode, upiId, isPrimary } = req.body;
+      const { accountType, accountHolderName, bankName, accountNumber, ifscCode, upiId, isPrimary } = req.body;
 
       if (!accountType || !accountHolderName) {
         res.status(400).json({ success: false, error: 'Account type and holder name are required' });
@@ -112,10 +112,10 @@ export class PayoutsController {
       }
 
       const account = await queryPostgresSingle(
-        `INSERT INTO payout_accounts (provider_id, account_type, account_holder_name, account_number, ifsc_code, upi_id, is_primary, is_verified)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, true)
+        `INSERT INTO payout_accounts (provider_id, account_type, account_holder_name, bank_name, account_number, ifsc_code, upi_id, is_primary, is_verified)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true)
          RETURNING *`,
-        [providerId, accountType, accountHolderName, accountNumber || null, ifscCode || null, upiId || null, isPrimary ?? true]
+        [providerId, accountType, accountHolderName, bankName || null, accountNumber || null, ifscCode || null, upiId || null, isPrimary ?? true]
       );
 
       res.status(201).json({ success: true, message: 'Payout account added', data: account });
