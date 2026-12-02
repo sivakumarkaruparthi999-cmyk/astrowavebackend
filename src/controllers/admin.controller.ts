@@ -240,6 +240,8 @@ export class AdminController {
                app.document_names AS application_document_names,
                app.certificates AS application_certificates,
                app.certificate_names AS application_certificate_names,
+               app.agreement_accepted, app.agreement_date, app.agreement_place,
+               app.agreement_signature, app.agreement_signed_at,
                COALESCE(pa.bank_name, app.bank_name) AS bank_name,
                COALESCE(pa.account_holder_name, app.account_holder_name) AS account_holder_name,
                COALESCE(pa.account_number, app.account_number) AS account_number,
@@ -260,7 +262,8 @@ export class AdminController {
         LEFT JOIN provider_earnings pe ON u.id = pe.provider_id
         LEFT JOIN LATERAL (
           SELECT aadhaar_number, pan_number, documents, document_names, certificates, certificate_names,
-                 bank_name, account_holder_name, account_number, ifsc_code, upi_id
+                 bank_name, account_holder_name, account_number, ifsc_code, upi_id,
+                 agreement_accepted, agreement_date, agreement_place, agreement_signature, agreement_signed_at
           FROM astrologer_applications
           WHERE user_id = u.id
           ORDER BY created_at DESC

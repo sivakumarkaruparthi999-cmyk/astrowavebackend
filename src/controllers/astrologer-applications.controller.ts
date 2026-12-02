@@ -53,6 +53,10 @@ export class AstrologerApplicationsController {
         accountNumber,
         ifscCode,
         upiId,
+        agreementAccepted,
+        agreementDate,
+        agreementPlace,
+        agreementSignature,
         isConfirmed,
         password,
       } = req.body;
@@ -152,10 +156,34 @@ export class AstrologerApplicationsController {
         return;
       }
 
-      if (isConfirmed !== true && isConfirmed !== 'true') {
+      const isAgreementSigned = agreementAccepted === true || agreementAccepted === 'true' || isConfirmed === true || isConfirmed === 'true';
+      if (!isAgreementSigned) {
         res.status(400).json({
           success: false,
-          error: 'You must confirm that the information provided is accurate and complete',
+          error: 'You must read and accept the AstroWave Astrologer Partner Agreement before submitting',
+        });
+        return;
+      }
+
+      const cleanAgreementPlace = typeof agreementPlace === 'string' ? agreementPlace.trim() : '';
+      const cleanAgreementSignature = typeof agreementSignature === 'string' ? agreementSignature.trim() : '';
+      const cleanAgreementDate =
+        typeof agreementDate === 'string' && agreementDate.trim()
+          ? agreementDate.trim()
+          : new Date().toLocaleDateString('en-IN');
+
+      if (!cleanAgreementPlace) {
+        res.status(400).json({
+          success: false,
+          error: 'Place is mandatory in the Astrologer Partner Agreement declaration',
+        });
+        return;
+      }
+
+      if (!cleanAgreementSignature) {
+        res.status(400).json({
+          success: false,
+          error: 'Astrologer Signature is mandatory in the Partner Agreement declaration',
         });
         return;
       }
@@ -323,6 +351,7 @@ export class AstrologerApplicationsController {
           bio, specializations, consultation_experience, location, intro_video,
           certificates, certificate_names, documents, document_names,
           aadhaar_number, pan_number, bank_name, account_holder_name, account_number, ifsc_code, upi_id,
+          agreement_accepted, agreement_date, agreement_place, agreement_signature, agreement_signed_at,
           status, submitted_at, updated_at
         ) VALUES (
           $1, $2, $3, $4, $5, $6, $7,
@@ -330,6 +359,7 @@ export class AstrologerApplicationsController {
           $13, $14, $15, $16, $17,
           $18, $19, $20, $21,
           $22, $23, $24, $25, $26, $27, $28,
+          true, $29, $30, $31, NOW(),
           'SUBMITTED', NOW(), NOW()
         ) RETURNING *`,
         [
@@ -361,6 +391,9 @@ export class AstrologerApplicationsController {
           cleanAccountNumber,
           cleanIfsc,
           cleanUpi,
+          cleanAgreementDate,
+          cleanAgreementPlace,
+          cleanAgreementSignature,
         ]
       );
 
@@ -590,6 +623,7 @@ export class AstrologerApplicationsController {
                years_of_experience, bio, specializations, consultation_experience,
                location, intro_video, certificates, certificate_names, documents, document_names,
                aadhaar_number, pan_number, bank_name, account_holder_name, account_number, ifsc_code, upi_id,
+               agreement_accepted, agreement_date, agreement_place, agreement_signature, agreement_signed_at,
                status, rejection_reason, submitted_at, reviewed_at, approved_at, rejected_at,
                created_at, updated_at
         FROM astrologer_applications
