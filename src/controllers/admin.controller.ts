@@ -1,7 +1,9 @@
 import { Response } from 'express';
+import crypto from 'crypto';
 import { pgPool, queryPostgres, queryPostgresSingle } from '../config/db.js';
 import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { disconnectUserSockets, getSocketServer } from '../websocket/socket.server.js';
+import { StorageService } from '../services/storage.service.js';
 
 export class AdminController {
   static async getDashboardStats(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -430,8 +432,38 @@ export class AdminController {
         isMuhuratEligible,
         isChatEnabled,
         isCallEnabled,
+        avatarUrl,
+        profilePhoto,
       } = req.body;
       const verifiedBool = isVerified ?? (status === 'approved');
+
+      // Process uploaded avatar photo if provided
+      let resolvedPhoto = avatarUrl || profilePhoto;
+      if (resolvedPhoto && typeof resolvedPhoto === 'string' && resolvedPhoto.startsWith('data:image/')) {
+        try {
+          const extMatch = resolvedPhoto.match(/^data:image\/(\w+);base64,/);
+          const ext = extMatch ? `.${extMatch[1] === 'jpeg' ? 'jpg' : extMatch[1]}` : '.jpg';
+          const filename = `astro_admin_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+          resolvedPhoto = await StorageService.saveBase64File('avatars', filename, resolvedPhoto);
+        } catch (photoErr) {
+          console.warn('[AdminController] Failed to persist astrologer avatar photo:', photoErr);
+        }
+      }
+
+      if (resolvedPhoto) {
+        await queryPostgres(
+          `INSERT INTO profiles (id, avatar_url, updated_at)
+           VALUES ($1, $2, NOW())
+           ON CONFLICT (id) DO UPDATE SET avatar_url = EXCLUDED.avatar_url, updated_at = NOW()`,
+          [id, resolvedPhoto]
+        );
+        await queryPostgres(
+          `UPDATE astrologer_applications
+           SET profile_photo = $1, updated_at = NOW()
+           WHERE user_id = $2`,
+          [resolvedPhoto, id]
+        );
+      }
 
       const chatPrice = chatRate !== undefined && chatRate !== null && chatRate !== '' ? Number(chatRate) : (perMinuteRate !== undefined && perMinuteRate !== null && perMinuteRate !== '' ? Number(perMinuteRate) : null);
       const callPrice = callRate !== undefined && callRate !== null && callRate !== '' ? Number(callRate) : null;

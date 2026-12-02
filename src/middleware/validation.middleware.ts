@@ -139,7 +139,9 @@ export const consultationCreateSchema = z
 export const updateProfileSchema = z
   .object({
     fullName: z.string().min(1).max(100).optional(),
-    avatarUrl: z.string().url().max(500).optional(),
+    avatarUrl: z.string().optional(),
+    avatar_url: z.string().optional(),
+    profilePhoto: z.string().optional(),
     dateOfBirth: z.string().max(50).optional(),
     timeOfBirth: z.string().max(50).optional(),
     placeOfBirth: z.string().max(100).optional(),
@@ -148,7 +150,7 @@ export const updateProfileSchema = z
     longitude: z.number().min(-180).max(180).optional(),
     bio: z.string().max(1000).optional(),
   })
-  .strict();
+  .passthrough();
 
 export const paymentOrderSchema = z
   .object({
@@ -198,4 +200,6 @@ export const adminVerifyAstrologerSchema = z
     isMuhuratEligible: z.boolean().optional(),
     isChatEnabled: z.boolean().optional(),
     isCallEnabled: z.boolean().optional(),
+    avatarUrl: z.string().optional(),
+    profilePhoto: z.string().optional(),
   });

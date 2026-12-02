@@ -10,9 +10,9 @@ export class UsersController {
   static async updateProfile(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const userId = req.user?.userId;
-      const { fullName, avatarUrl, dateOfBirth, timeOfBirth, placeOfBirth, gender, latitude, longitude, bio } = req.body;
+      const { fullName, avatarUrl, avatar_url, profilePhoto, dateOfBirth, timeOfBirth, placeOfBirth, gender, latitude, longitude, bio } = req.body;
 
-      let resolvedAvatar = avatarUrl;
+      let resolvedAvatar = avatarUrl || avatar_url || profilePhoto;
       if (resolvedAvatar && typeof resolvedAvatar === 'string' && resolvedAvatar.startsWith('data:image/')) {
         try {
           const extMatch = resolvedAvatar.match(/^data:image\/(\w+);base64,/);
@@ -24,20 +24,31 @@ export class UsersController {
       }
 
       await queryPostgres(
-        `UPDATE profiles
-         SET full_name = COALESCE($1, full_name),
-             avatar_url = COALESCE($2, avatar_url),
-             date_of_birth = COALESCE($3, date_of_birth),
-             time_of_birth = COALESCE($4, time_of_birth),
-             place_of_birth = COALESCE($5, place_of_birth),
-             gender = COALESCE($6, gender),
-             latitude = COALESCE($7, latitude),
-             longitude = COALESCE($8, longitude),
-             bio = COALESCE($9, bio),
-             updated_at = NOW()
-         WHERE id = $10`,
+        `INSERT INTO profiles (id, full_name, avatar_url, date_of_birth, time_of_birth, place_of_birth, gender, latitude, longitude, bio, updated_at)
+         VALUES ($10, $1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+         ON CONFLICT (id) DO UPDATE SET
+           full_name = COALESCE(EXCLUDED.full_name, profiles.full_name),
+           avatar_url = COALESCE(EXCLUDED.avatar_url, profiles.avatar_url),
+           date_of_birth = COALESCE(EXCLUDED.date_of_birth, profiles.date_of_birth),
+           time_of_birth = COALESCE(EXCLUDED.time_of_birth, profiles.time_of_birth),
+           place_of_birth = COALESCE(EXCLUDED.place_of_birth, profiles.place_of_birth),
+           gender = COALESCE(EXCLUDED.gender, profiles.gender),
+           latitude = COALESCE(EXCLUDED.latitude, profiles.latitude),
+           longitude = COALESCE(EXCLUDED.longitude, profiles.longitude),
+           bio = COALESCE(EXCLUDED.bio, profiles.bio),
+           updated_at = NOW()`,
         [fullName, resolvedAvatar, dateOfBirth, timeOfBirth, placeOfBirth, gender, latitude, longitude, bio, userId]
       );
+
+      // If this user is an astrologer, sync the photo with astrologer_applications
+      if (resolvedAvatar) {
+        await queryPostgres(
+          `UPDATE astrologer_applications
+           SET profile_photo = $1, updated_at = NOW()
+           WHERE user_id = $2`,
+          [resolvedAvatar, userId]
+        );
+      }
 
       const updated = await queryPostgresSingle('SELECT * FROM profiles WHERE id = $1', [userId]);
 
