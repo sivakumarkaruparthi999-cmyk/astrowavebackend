@@ -160,7 +160,7 @@ export class AstrologerApplicationsController {
       if (!isAgreementSigned) {
         res.status(400).json({
           success: false,
-          error: 'You must read and accept the AstroWave Astrologer Partner Agreement before submitting',
+          error: 'You must read and accept the AstroWave Onboarding Rules and Regulations before submitting',
         });
         return;
       }
@@ -175,7 +175,7 @@ export class AstrologerApplicationsController {
       if (!cleanAgreementPlace) {
         res.status(400).json({
           success: false,
-          error: 'Place is mandatory in the Astrologer Partner Agreement declaration',
+          error: 'Place is mandatory in the Onboarding Rules and Regulations declaration',
         });
         return;
       }
@@ -183,7 +183,7 @@ export class AstrologerApplicationsController {
       if (!cleanAgreementSignature) {
         res.status(400).json({
           success: false,
-          error: 'Astrologer Signature is mandatory in the Partner Agreement declaration',
+          error: 'Astrologer Signature is mandatory in the Onboarding Rules and Regulations declaration',
         });
         return;
       }
