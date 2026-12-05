@@ -70,9 +70,9 @@ export function initSocketServer(io: SocketIOServer) {
   });
 
   io.on('connection', (socket: AuthenticatedSocket) => {
-    // Only trust identity verified from JWT in handshake middleware
-    const userId = socket.userId || '';
-    const userRole = socket.userRole || '';
+    // Mutable identity refs so reauthenticate updates all socket handlers on this connection
+    let userId = socket.userId || '';
+    let userRole = socket.userRole || '';
 
     if (userId) {
       socket.join(`user_${userId}`);
@@ -145,6 +145,8 @@ export function initSocketServer(io: SocketIOServer) {
         socket.userId = authUserId;
         socket.userRole = authRole;
         socket.tokenExp = authExp;
+        userId = authUserId;
+        userRole = authRole;
 
         if (socket.expiryTimer) {
           clearTimeout(socket.expiryTimer);
@@ -813,10 +815,11 @@ export function initSocketServer(io: SocketIOServer) {
       }
     });
 
-    // 2. Call Accept
+    // 2. Call Accept & Peer Ready Signaling
     socket.on('call_accept', async (data) => {
       const { consultationId, sessionId } = data || {};
-      const consultation = await validateCallParticipant(consultationId, userId);
+      const activeUserId = socket.userId || userId;
+      const consultation = await validateCallParticipant(consultationId, activeUserId);
       if (!consultation) return;
 
       await CallsService.logCallSession({
@@ -828,9 +831,28 @@ export function initSocketServer(io: SocketIOServer) {
         event: 'call_accepted',
       });
 
-      const acceptPayload = { consultationId, sessionId, acceptedBy: userId, timestamp: new Date().toISOString() };
+      const recipientId = consultation.user_id === activeUserId ? consultation.astrologer_id : consultation.user_id;
+      const acceptPayload = { consultationId, sessionId, acceptedBy: activeUserId, timestamp: new Date().toISOString() };
       io.to(`consultation_${consultationId}`).emit('call_accept', acceptPayload);
       io.to(`consultation_${consultationId}`).emit('call_accepted', acceptPayload);
+      if (recipientId) {
+        io.to(`user_${recipientId}`).emit('call_accept', acceptPayload);
+        io.to(`user_${recipientId}`).emit('call_accepted', acceptPayload);
+      }
+    });
+
+    socket.on('call_ready', async (data) => {
+      const { consultationId, sessionId } = data || {};
+      const activeUserId = socket.userId || userId;
+      const consultation = await validateCallParticipant(consultationId, activeUserId);
+      if (!consultation) return;
+
+      const recipientId = consultation.user_id === activeUserId ? consultation.astrologer_id : consultation.user_id;
+      const readyPayload = { consultationId, sessionId, readyBy: activeUserId, timestamp: new Date().toISOString() };
+      socket.to(`consultation_${consultationId}`).emit('call_ready', readyPayload);
+      if (recipientId) {
+        io.to(`user_${recipientId}`).emit('call_ready', readyPayload);
+      }
     });
 
     // 3. Call Reject

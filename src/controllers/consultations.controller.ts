@@ -78,6 +78,29 @@ export class ConsultationsController {
       );
 
       if (existing) {
+        if (existing.state === 'REQUESTED') {
+          const io = getSocketServer();
+          if (io) {
+            const userProfile = await queryPostgresSingle('SELECT full_name FROM profiles WHERE id = $1', [userId]);
+            const socketPayload = {
+              id: existing.id,
+              consultationId: existing.id,
+              userId: userId,
+              customerId: userId,
+              senderId: userId,
+              user_id: userId,
+              customer_id: userId,
+              customerName: userProfile?.full_name || 'Customer',
+              astrologerId: astrologerId,
+              type: existing.type || type,
+              status: 'REQUESTED',
+              ratePerMinute: Number(existing.rate_per_minute || ratePerMinute),
+              createdAt: existing.created_at || new Date().toISOString(),
+            };
+            io.to(`user_${astrologerId}`).emit('consultation_requested', socketPayload);
+            io.to(`user_${astrologerId}`).emit('incoming_consultation', socketPayload);
+          }
+        }
         res.status(200).json({
           success: true,
           message: 'Existing ongoing or requested consultation resumed',
