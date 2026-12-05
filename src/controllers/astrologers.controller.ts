@@ -20,7 +20,26 @@ export class AstrologersController {
         FROM users u
         JOIN astrologer_profiles ap ON u.id = ap.id
         LEFT JOIN profiles p ON u.id = p.id
-        WHERE u.role = 'astrologer' AND u.status = 'active' AND ap.is_verified = true
+        WHERE u.role = 'astrologer'
+          AND u.status = 'active'
+          AND (
+            ap.is_verified = true
+            OR LOWER(COALESCE(ap.verification_status, '')) IN ('approved', 'verified')
+            OR u.is_verified = true
+            OR EXISTS (
+              SELECT 1 FROM astrologer_applications aa
+              WHERE aa.status = 'APPROVED'
+                AND (
+                  aa.user_id = u.id
+                  OR (u.email IS NOT NULL AND aa.email IS NOT NULL AND LOWER(TRIM(aa.email)) = LOWER(TRIM(u.email)))
+                  OR (
+                    u.phone IS NOT NULL AND aa.phone IS NOT NULL
+                    AND LENGTH(REGEXP_REPLACE(u.phone, '\D', '', 'g')) >= 10
+                    AND RIGHT(REGEXP_REPLACE(aa.phone, '\D', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(u.phone, '\D', '', 'g'), 10)
+                  )
+                )
+            )
+          )
       `;
       const params: any[] = [];
 
@@ -64,6 +83,7 @@ export class AstrologersController {
         const activeType = a.active_consultation_type || (isBusy ? 'call' : null);
         return {
           ...a,
+          is_verified: true,
           is_busy: isBusy,
           active_consultation_type: isBusy ? activeType : null,
           waiting_users_count: Number(a.waiting_users_count || 0),
@@ -97,10 +117,24 @@ export class AstrologersController {
                 ap.experience_years, ap.hourly_rate, ap.per_minute_rate,
                 ap.call_per_minute_rate, ap.is_muhurat_eligible,
                 ap.is_chat_enabled, ap.is_call_enabled,
-                ap.is_verified, ap.is_online, ap.is_busy, ap.rating,
+                ap.is_verified, ap.verification_status, u.is_verified AS user_is_verified,
+                ap.is_online, ap.is_busy, ap.rating,
                 ap.total_reviews, ap.total_consultations, ap.languages, ap.specializations,
                 (SELECT c.type FROM consultations c WHERE c.astrologer_id = u.id AND c.state IN ('ACTIVE', 'ACCEPTED') ORDER BY c.created_at DESC LIMIT 1) AS active_consultation_type,
-                (SELECT COUNT(*)::int FROM consultations c WHERE c.astrologer_id = u.id AND c.state = 'REQUESTED') AS waiting_users_count
+                (SELECT COUNT(*)::int FROM consultations c WHERE c.astrologer_id = u.id AND c.state = 'REQUESTED') AS waiting_users_count,
+                EXISTS (
+                  SELECT 1 FROM astrologer_applications aa
+                  WHERE aa.status = 'APPROVED'
+                    AND (
+                      aa.user_id = u.id
+                      OR (u.email IS NOT NULL AND aa.email IS NOT NULL AND LOWER(TRIM(aa.email)) = LOWER(TRIM(u.email)))
+                      OR (
+                        u.phone IS NOT NULL AND aa.phone IS NOT NULL
+                        AND LENGTH(REGEXP_REPLACE(u.phone, '\D', '', 'g')) >= 10
+                        AND RIGHT(REGEXP_REPLACE(aa.phone, '\D', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(u.phone, '\D', '', 'g'), 10)
+                      )
+                    )
+                ) AS has_approved_app
          FROM users u
          JOIN astrologer_profiles ap ON u.id = ap.id
          LEFT JOIN profiles p ON u.id = p.id
@@ -118,8 +152,14 @@ export class AstrologersController {
       const callerRole = (req as AuthenticatedRequest).user?.role;
       const isSelf = callerId && callerId === astrologer.id;
       const isAdmin = callerRole === 'admin' || callerRole === 'super_admin';
+      const isEffectiveVerified = Boolean(
+        astrologer.is_verified ||
+        ['approved', 'verified'].includes(String(astrologer.verification_status || '').toLowerCase()) ||
+        astrologer.user_is_verified ||
+        astrologer.has_approved_app
+      );
 
-      if (!astrologer.is_verified && !isSelf && !isAdmin) {
+      if (!isEffectiveVerified && !isSelf && !isAdmin) {
         res.status(404).json({ success: false, error: 'Astrologer profile is pending verification and not publicly available' });
         return;
       }
@@ -147,6 +187,7 @@ export class AstrologersController {
         success: true,
         data: {
           ...astrologer,
+          is_verified: isEffectiveVerified,
           is_busy: isBusy,
           active_consultation_type: isBusy ? activeType : null,
           waiting_users_count: Number(astrologer.waiting_users_count || 0),

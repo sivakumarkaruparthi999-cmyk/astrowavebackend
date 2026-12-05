@@ -743,10 +743,18 @@ export class AstrologerApplicationsController {
         [app.id, prevStatus, adminId, notes || 'Application approved by administrator']
       );
 
-      // 3. Activate user account
+      // 3. Activate user account (match case-insensitive email or last-10-digit phone if user_id missing)
       let userId = app.user_id;
       if (!userId) {
-        let u = await queryPostgresSingle('SELECT id FROM users WHERE email = $1 OR phone = $2', [app.email, app.phone]);
+        const normEmail = app.email ? String(app.email).trim().toLowerCase() : '';
+        const normDigits = app.phone ? String(app.phone).replace(/\D/g, '').slice(-10) : '';
+        const u = await queryPostgresSingle(
+          `SELECT id FROM users
+           WHERE ($1 <> '' AND LOWER(TRIM(email)) = $1)
+              OR ($2 <> '' AND LENGTH($2) = 10 AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = $2)
+           LIMIT 1`,
+          [normEmail, normDigits]
+        );
         if (u) {
           userId = u.id;
           await queryPostgres('UPDATE astrologer_applications SET user_id = $1 WHERE id = $2', [userId, app.id]);
