@@ -9,7 +9,10 @@ export class AstrologersController {
       const { search, specialization, language, isOnline, service, muhurat, is_muhurat_eligible, channel } = req.query;
 
       let sql = `
-        SELECT u.id, p.avatar_url, ap.display_name, ap.bio,
+        SELECT u.id, p.avatar_url,
+                COALESCE(NULLIF(TRIM(ap.display_name), ''), NULLIF(TRIM(p.full_name), ''), 'Astrologer') AS display_name,
+                p.full_name AS full_name,
+                ap.bio,
                 ap.experience_years, ap.hourly_rate, ap.per_minute_rate,
                 ap.call_per_minute_rate, ap.is_muhurat_eligible,
                 ap.is_chat_enabled, ap.is_call_enabled,
@@ -59,7 +62,7 @@ export class AstrologersController {
 
       if (search) {
         params.push(`%${search}%`);
-        sql += ` AND (ap.display_name ILIKE $${params.length} OR ap.bio ILIKE $${params.length})`;
+        sql += ` AND (ap.display_name ILIKE $${params.length} OR p.full_name ILIKE $${params.length} OR ap.bio ILIKE $${params.length})`;
       }
 
       if (specialization) {
