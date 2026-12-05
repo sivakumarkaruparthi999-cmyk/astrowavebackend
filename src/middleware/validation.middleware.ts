@@ -87,10 +87,10 @@ export const validatePagination = (req: Request, res: Response, next: NextFuncti
       });
       return;
     }
-    if (parsedLimit > 100) {
+    if (parsedLimit > 500) {
       res.status(400).json({
         success: false,
-        error: 'Invalid pagination: limit cannot exceed 100',
+        error: 'Invalid pagination: limit cannot exceed 500',
       });
       return;
     }
