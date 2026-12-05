@@ -33,6 +33,10 @@ export function disconnectUserSockets(userId: string): void {
 // Set to track processed leave events: `${consultationId}:${userId}`
 export const processedLeaveEvents = new Set<string>();
 
+// Short-lived in-memory cache of consultation participants to avoid DB round-trips on every ICE candidate
+const consultationParticipantCache = new Map<string, { user_id: string; astrologer_id: string; cachedAt: number }>();
+const PARTICIPANT_CACHE_TTL_MS = 5 * 60 * 1000;
+
 export function initSocketServer(io: SocketIOServer) {
   ioInstance = io;
 
@@ -334,6 +338,12 @@ export function initSocketServer(io: SocketIOServer) {
         );
 
         if (!consultation) return;
+
+        consultationParticipantCache.set(consultationId, {
+          user_id: consultation.user_id,
+          astrologer_id: consultation.astrologer_id,
+          cachedAt: Date.now(),
+        });
 
         const isParticipant = consultation.user_id === userId || consultation.astrologer_id === userId;
         const isAdmin = userRole === 'admin' || userRole === 'super_admin';
@@ -749,10 +759,27 @@ export function initSocketServer(io: SocketIOServer) {
       const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       if (!uuidRegex.test(consId)) return null;
       try {
-        const cons = await queryPostgresSingle('SELECT * FROM consultations WHERE id = $1', [consId]);
+        const activeRole = socket.userRole || userRole;
+        const isAdmin = activeRole === 'admin' || activeRole === 'super_admin';
+        const cached = consultationParticipantCache.get(consId);
+        if (cached && Date.now() - cached.cachedAt < PARTICIPANT_CACHE_TTL_MS) {
+          if (cached.user_id === uId || cached.astrologer_id === uId || isAdmin) {
+            return cached;
+          }
+          return null;
+        }
+
+        const cons = await queryPostgresSingle(
+          'SELECT id, user_id, astrologer_id FROM consultations WHERE id = $1',
+          [consId]
+        );
         if (!cons) return null;
+        consultationParticipantCache.set(consId, {
+          user_id: cons.user_id,
+          astrologer_id: cons.astrologer_id,
+          cachedAt: Date.now(),
+        });
         const isParticipant = cons.user_id === uId || cons.astrologer_id === uId;
-        const isAdmin = userRole === 'admin' || userRole === 'super_admin';
         if (!isParticipant && !isAdmin) {
           return null;
         }
