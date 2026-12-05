@@ -48,6 +48,7 @@ export async function runMigrations(closePool: boolean = true) {
       '019_persistent_uploaded_files.sql',
       '020_astrologer_kyc_and_bank_details.sql',
       '021_astrologer_agreement_acceptance.sql',
+      '022_restore_verified_astrologers_online.sql',
     ];
 
     let appliedCount = 0;

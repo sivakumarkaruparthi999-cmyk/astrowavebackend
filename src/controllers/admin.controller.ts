@@ -460,6 +460,7 @@ export class AdminController {
         isMuhuratEligible,
         isChatEnabled,
         isCallEnabled,
+        isOnline,
         avatarUrl,
         profilePhoto,
         removePhoto,
@@ -523,6 +524,12 @@ export class AdminController {
       const chatBool = isChatEnabled !== undefined ? Boolean(isChatEnabled) : null;
       const callBool = isCallEnabled !== undefined ? Boolean(isCallEnabled) : null;
       const expNum = experienceYears !== undefined && experienceYears !== null && experienceYears !== '' ? Number(experienceYears) : null;
+      const onlineBool =
+        isOnline !== undefined
+          ? Boolean(isOnline)
+          : verifiedBool !== null
+          ? verifiedBool
+          : null;
 
       await queryPostgres(
         `UPDATE astrologer_profiles
@@ -536,9 +543,10 @@ export class AdminController {
              display_name = COALESCE($9, display_name),
              bio = COALESCE($10, bio),
              experience_years = COALESCE($11, experience_years),
+             is_online = COALESCE($12, is_online),
              updated_at = NOW()
          WHERE id = $3`,
-        [verifiedBool, statusParam, id, chatPrice, callPrice, muhuratBool, chatBool, callBool, displayName ?? null, bio ?? null, expNum]
+        [verifiedBool, statusParam, id, chatPrice, callPrice, muhuratBool, chatBool, callBool, displayName ?? null, bio ?? null, expNum, onlineBool]
       );
 
       if (displayName) {
@@ -578,8 +586,14 @@ export class AdminController {
       await queryPostgres(
         `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
          VALUES ($1, 'admin_verify_astrologer', 'astrologer_profile', $2, $3)`,
-        [req.user?.userId, id, JSON.stringify({ isVerified: verifiedBool, status: statusParam, chatPrice, callPrice, isMuhuratEligible: muhuratBool, isChatEnabled: chatBool, isCallEnabled: callBool, updatedPhoto: finalAvatarUrl !== undefined, displayName, experienceYears: expNum })]
+        [req.user?.userId, id, JSON.stringify({ isVerified: verifiedBool, status: statusParam, chatPrice, callPrice, isMuhuratEligible: muhuratBool, isChatEnabled: chatBool, isCallEnabled: callBool, isOnline: onlineBool, updatedPhoto: finalAvatarUrl !== undefined, displayName, experienceYears: expNum })]
       );
+
+      const io = getSocketServer();
+      if (io && onlineBool !== null) {
+        io.emit('astrologer_presence_changed', { astrologerId: id, isOnline: onlineBool });
+        io.emit('astrologer_status_changed', { astrologerId: id, isOnline: onlineBool });
+      }
 
       // If approved or verified, send notification to the astrologer
       if (verifiedBool === true) {
@@ -592,7 +606,6 @@ export class AdminController {
             [id, notifTitle, notifBody, JSON.stringify({ verifiedAt: new Date().toISOString(), link: '/profile' })]
           );
 
-          const io = getSocketServer();
           if (io) {
             const notifPayload = {
               id: `verif_${id}_${Date.now()}`,
@@ -606,7 +619,7 @@ export class AdminController {
             };
             io.to(`user_${id}`).emit('notification', notifPayload);
             io.to(`user_${id}`).emit('astrologer_approved', notifPayload);
-            io.emit('astrologer_status_changed', { userId: id, status: 'APPROVED', isVerified: true });
+            io.emit('astrologer_status_changed', { userId: id, astrologerId: id, status: 'APPROVED', isVerified: true, isOnline: onlineBool ?? true });
           }
         } catch (notifErr) {
           console.warn('[AdminController] Failed to dispatch astrologer verification notification:', notifErr);
@@ -618,6 +631,7 @@ export class AdminController {
         message: 'Astrologer profile and settings updated',
         data: {
           id,
+          ...(onlineBool !== null ? { isOnline: onlineBool } : {}),
           ...(finalAvatarUrl !== undefined ? { avatarUrl: finalAvatarUrl } : {}),
           ...(displayName ? { displayName } : {}),
           ...(bio !== undefined ? { bio } : {}),

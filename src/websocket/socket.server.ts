@@ -162,6 +162,16 @@ export function initSocketServer(io: SocketIOServer) {
 
         socket.join(`user_${authUserId}`);
         socket.join(`role_${authRole}`);
+        if (authRole === 'astrologer') {
+          queryPostgresSingle(
+            'SELECT is_online FROM astrologer_profiles WHERE id = $1',
+            [authUserId]
+          ).then((prof) => {
+            if (prof?.is_online) {
+              io.emit('astrologer_presence_changed', { astrologerId: authUserId, isOnline: true });
+            }
+          }).catch((e) => console.error('Error checking astrologer status on reauthenticate:', e));
+        }
         console.log(`[Socket.IO] Socket reauthenticated for user ${authUserId} (${authRole})`);
         if (callback) callback({ success: true, userId: authUserId, role: authRole });
       } catch (err) {
@@ -1016,16 +1026,13 @@ export function initSocketServer(io: SocketIOServer) {
     socket.on('call_end', handleCallEnd);
     socket.on('call_ended', handleCallEnd);
 
-    // Disconnect handling
+    // Disconnect handling: keep persisted database is_online status intact so
+    // server restarts, mobile backgrounding, page reloads, or transient reconnects
+    // do not force astrologers offline unexpectedly. Availability is controlled explicitly
+    // by the astrologer's Go Online / Go Offline toggle or admin action.
     socket.on('disconnect', (reason) => {
-      if (userId && userRole === 'astrologer') {
-        queryPostgres(
-          'UPDATE astrologer_profiles SET is_online = false, updated_at = NOW() WHERE id = $1',
-          [userId]
-        ).catch((e) => console.error('Error updating astrologer offline status:', e));
-        io.emit('astrologer_presence_changed', { astrologerId: userId, isOnline: false });
-      }
-      console.log(`[Socket.IO] Socket ${socket.id} (user ${userId}) disconnected. Reason: ${reason}`);
+      const disconnectedUserId = socket.userId || userId;
+      console.log(`[Socket.IO] Socket ${socket.id} (user ${disconnectedUserId}) disconnected. Reason: ${reason}`);
     });
   });
 }

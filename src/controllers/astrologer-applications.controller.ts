@@ -789,7 +789,7 @@ export class AstrologerApplicationsController {
             $1, $2, $3, $4, $5, $6,
             $7, $8, $9,
             $10, $11, true, 'approved',
-            false, false, 5.0, 0, 0, NOW()
+            true, false, 5.0, 0, 0, NOW()
           )
           ON CONFLICT (id) DO UPDATE SET
             display_name = EXCLUDED.display_name,
@@ -804,6 +804,7 @@ export class AstrologerApplicationsController {
             is_call_enabled = COALESCE($11, astrologer_profiles.is_call_enabled),
             is_verified = true,
             verification_status = 'approved',
+            is_online = true,
             updated_at = NOW()`,
           [
             userId,
@@ -857,7 +858,8 @@ export class AstrologerApplicationsController {
             };
             io.to(`user_${userId}`).emit('notification', notifPayload);
             io.to(`user_${userId}`).emit('astrologer_approved', notifPayload);
-            io.emit('astrologer_status_changed', { userId, status: 'APPROVED', isVerified: true });
+            io.emit('astrologer_presence_changed', { astrologerId: userId, isOnline: true });
+            io.emit('astrologer_status_changed', { userId, astrologerId: userId, status: 'APPROVED', isVerified: true, isOnline: true });
             console.log(`[AstrologerApplications] Dispatched approval notification to user_${userId}`);
           }
         } catch (notifErr) {
