@@ -51,6 +51,7 @@ export async function runMigrations(closePool: boolean = true) {
       '022_restore_verified_astrologers_online.sql',
       '023_credit_javed_wallet_1000.sql',
       '024_sync_approved_astrologers.sql',
+      '025_ensure_verified_astrologer_profiles.sql',
     ];
 
     let appliedCount = 0;

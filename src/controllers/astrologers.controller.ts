@@ -295,6 +295,25 @@ export class AstrologersController {
       const callRateVal = callPerMinuteRate !== undefined ? Number(callPerMinuteRate) : (call_per_minute_rate !== undefined ? Number(call_per_minute_rate) : null);
 
       await queryPostgres(
+        `INSERT INTO astrologer_profiles (
+           id, display_name, is_verified, verification_status, per_minute_rate, call_per_minute_rate, updated_at
+         )
+         SELECT
+           u.id,
+           COALESCE(NULLIF(TRIM(p.full_name), ''), 'Astrologer'),
+           u.is_verified,
+           CASE WHEN u.is_verified THEN 'approved'::verification_status ELSE 'pending'::verification_status END,
+           25.00,
+           25.00,
+           NOW()
+         FROM users u
+         LEFT JOIN profiles p ON p.id = u.id
+         WHERE u.id = $1
+         ON CONFLICT (id) DO NOTHING`,
+        [astrologerId]
+      );
+
+      await queryPostgres(
         `UPDATE astrologer_profiles
          SET is_online = COALESCE($1, is_online),
              is_busy = COALESCE($2, is_busy),
