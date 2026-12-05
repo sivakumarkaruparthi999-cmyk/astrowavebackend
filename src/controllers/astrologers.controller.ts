@@ -24,7 +24,7 @@ export class AstrologersController {
           AND u.status = 'active'
           AND (
             ap.is_verified = true
-            OR LOWER(COALESCE(ap.verification_status, '')) IN ('approved', 'verified')
+            OR LOWER(COALESCE(ap.verification_status::text, '')) IN ('approved', 'verified')
             OR u.is_verified = true
             OR EXISTS (
               SELECT 1 FROM astrologer_applications aa

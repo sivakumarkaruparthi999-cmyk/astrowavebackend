@@ -68,5 +68,5 @@ FROM users u
 WHERE ap.id = u.id
   AND u.role = 'astrologer'
   AND u.status = 'active'
-  AND (u.is_verified = true OR LOWER(COALESCE(ap.verification_status, '')) IN ('approved', 'verified'))
-  AND (ap.is_verified = false OR LOWER(COALESCE(ap.verification_status, '')) NOT IN ('approved', 'verified'));
+  AND (u.is_verified = true OR LOWER(COALESCE(ap.verification_status::text, '')) IN ('approved', 'verified'))
+  AND (ap.is_verified = false OR LOWER(COALESCE(ap.verification_status::text, '')) NOT IN ('approved', 'verified'));
