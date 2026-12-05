@@ -75,7 +75,7 @@ export class AstrologersController {
         sql += ` AND $${params.length} = ANY(ap.languages)`;
       }
 
-      const limit = Math.min(Math.max(1, parseInt(req.query.limit as string, 10) || 50), 100);
+      const limit = Math.min(Math.max(1, parseInt(req.query.limit as string, 10) || 200), 500);
       const offset = Math.max(0, parseInt(req.query.offset as string, 10) || 0);
       sql += ` ORDER BY ap.is_online DESC, ap.rating DESC, ap.total_consultations DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
       params.push(limit, offset);
