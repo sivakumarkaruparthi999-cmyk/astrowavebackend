@@ -876,10 +876,25 @@ export function initSocketServer(io: SocketIOServer) {
       io.to(`consultation_${consultationId}`).emit('call_rejected', rejectPayload);
     });
 
+    const emitToPeerInConsultation = (
+      consultation: any,
+      consultationId: string,
+      activeUserId: string,
+      events: Array<[string, any]>
+    ) => {
+      const recipientId = consultation.user_id === activeUserId ? consultation.astrologer_id : consultation.user_id;
+      const roomName = `consultation_${consultationId}`;
+      const emitter = recipientId ? socket.to(roomName).to(`user_${recipientId}`) : socket.to(roomName);
+      for (const [eventName, payload] of events) {
+        emitter.emit(eventName, payload);
+      }
+    };
+
     // 4. WebRTC Offer Relay
-    socket.on('webrtc_offer', async (data) => {
+    const handleOfferRelay = async (data: any) => {
       const { consultationId, sessionId, sdp, offer } = data || {};
-      const consultation = await validateCallParticipant(consultationId, userId);
+      const activeUserId = socket.userId || userId;
+      const consultation = await validateCallParticipant(consultationId, activeUserId);
       if (!consultation) return;
 
       const payload = {
@@ -887,32 +902,22 @@ export function initSocketServer(io: SocketIOServer) {
         sessionId,
         sdp: sdp || offer,
         offer: sdp || offer,
-        from: userId,
+        from: activeUserId,
       };
-      socket.to(`consultation_${consultationId}`).emit('webrtc_offer', payload);
-      socket.to(`consultation_${consultationId}`).emit('call_offer', payload);
-    });
+      emitToPeerInConsultation(consultation, consultationId, activeUserId, [
+        ['webrtc_offer', payload],
+        ['call_offer', payload],
+      ]);
+    };
 
-    socket.on('call_offer', async (data) => {
-      const { consultationId, sessionId, sdp, offer } = data || {};
-      const consultation = await validateCallParticipant(consultationId, userId);
-      if (!consultation) return;
-
-      const payload = {
-        consultationId,
-        sessionId,
-        sdp: sdp || offer,
-        offer: sdp || offer,
-        from: userId,
-      };
-      socket.to(`consultation_${consultationId}`).emit('webrtc_offer', payload);
-      socket.to(`consultation_${consultationId}`).emit('call_offer', payload);
-    });
+    socket.on('webrtc_offer', handleOfferRelay);
+    socket.on('call_offer', handleOfferRelay);
 
     // 5. WebRTC Answer Relay
-    socket.on('webrtc_answer', async (data) => {
+    const handleAnswerRelay = async (data: any) => {
       const { consultationId, sessionId, sdp, answer } = data || {};
-      const consultation = await validateCallParticipant(consultationId, userId);
+      const activeUserId = socket.userId || userId;
+      const consultation = await validateCallParticipant(consultationId, activeUserId);
       if (!consultation) return;
 
       const payload = {
@@ -920,58 +925,38 @@ export function initSocketServer(io: SocketIOServer) {
         sessionId,
         sdp: sdp || answer,
         answer: sdp || answer,
-        from: userId,
+        from: activeUserId,
       };
-      socket.to(`consultation_${consultationId}`).emit('webrtc_answer', payload);
-      socket.to(`consultation_${consultationId}`).emit('call_answer', payload);
-    });
+      emitToPeerInConsultation(consultation, consultationId, activeUserId, [
+        ['webrtc_answer', payload],
+        ['call_answer', payload],
+      ]);
+    };
 
-    socket.on('call_answer', async (data) => {
-      const { consultationId, sessionId, sdp, answer } = data || {};
-      const consultation = await validateCallParticipant(consultationId, userId);
-      if (!consultation) return;
-
-      const payload = {
-        consultationId,
-        sessionId,
-        sdp: sdp || answer,
-        answer: sdp || answer,
-        from: userId,
-      };
-      socket.to(`consultation_${consultationId}`).emit('webrtc_answer', payload);
-      socket.to(`consultation_${consultationId}`).emit('call_answer', payload);
-    });
+    socket.on('webrtc_answer', handleAnswerRelay);
+    socket.on('call_answer', handleAnswerRelay);
 
     // 6. ICE Candidate Relay
-    socket.on('webrtc_ice_candidate', async (data) => {
+    const handleIceRelay = async (data: any) => {
       const { consultationId, sessionId, candidate } = data || {};
-      const consultation = await validateCallParticipant(consultationId, userId);
+      const activeUserId = socket.userId || userId;
+      const consultation = await validateCallParticipant(consultationId, activeUserId);
       if (!consultation) return;
 
       const payload = {
         consultationId,
         sessionId,
         candidate,
-        from: userId,
+        from: activeUserId,
       };
-      socket.to(`consultation_${consultationId}`).emit('webrtc_ice_candidate', payload);
-      socket.to(`consultation_${consultationId}`).emit('ice_candidate', payload);
-    });
+      emitToPeerInConsultation(consultation, consultationId, activeUserId, [
+        ['webrtc_ice_candidate', payload],
+        ['ice_candidate', payload],
+      ]);
+    };
 
-    socket.on('ice_candidate', async (data) => {
-      const { consultationId, sessionId, candidate } = data || {};
-      const consultation = await validateCallParticipant(consultationId, userId);
-      if (!consultation) return;
-
-      const payload = {
-        consultationId,
-        sessionId,
-        candidate,
-        from: userId,
-      };
-      socket.to(`consultation_${consultationId}`).emit('webrtc_ice_candidate', payload);
-      socket.to(`consultation_${consultationId}`).emit('ice_candidate', payload);
-    });
+    socket.on('webrtc_ice_candidate', handleIceRelay);
+    socket.on('ice_candidate', handleIceRelay);
 
     // 7. WebRTC Call Connected Notification
     socket.on('call_connected', async (data) => {
