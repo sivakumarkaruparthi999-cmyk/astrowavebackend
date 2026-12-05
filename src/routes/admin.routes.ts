@@ -7,6 +7,7 @@ import {
   validatePagination,
   adminUpdateUserSchema,
   adminVerifyAstrologerSchema,
+  adminCreditWalletSchema,
 } from '../middleware/validation.middleware.js';
 
 const router = Router();
@@ -17,6 +18,7 @@ router.use(authenticate, requireRole(['admin', 'super_admin']));
 router.get('/stats', AdminController.getDashboardStats);
 router.get('/users', validatePagination, AdminController.listUsers);
 router.put('/users/:id', validateUuidParam('id'), validateBody(adminUpdateUserSchema), AdminController.updateUserStatus);
+router.post('/users/:id/wallet', validateUuidParam('id'), validateBody(adminCreditWalletSchema), AdminController.creditUserWallet);
 router.get('/astrologers', validatePagination, AdminController.listAstrologers);
 router.delete('/astrologers/:id', validateUuidParam('id'), AdminController.deleteAstrologer);
 router.post('/astrologers/clear-test-data', AdminController.clearTestAstrologers);

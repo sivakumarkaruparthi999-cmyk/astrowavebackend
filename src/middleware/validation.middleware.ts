@@ -209,3 +209,10 @@ export const adminVerifyAstrologerSchema = z
     experienceYears: z.coerce.number().min(0).max(100).optional(),
   })
   .passthrough();
+
+export const adminCreditWalletSchema = z
+  .object({
+    amount: z.coerce.number().positive('Amount must be greater than 0').max(100000, 'Maximum single credit is ₹1,00,000'),
+    description: z.string().max(300).optional(),
+  })
+  .strict();

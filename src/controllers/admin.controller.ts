@@ -4,6 +4,7 @@ import { pgPool, queryPostgres, queryPostgresSingle } from '../config/db.js';
 import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { disconnectUserSockets, getSocketServer } from '../websocket/socket.server.js';
 import { StorageService } from '../services/storage.service.js';
+import { WalletService } from '../services/wallet.service.js';
 
 export class AdminController {
   static async getDashboardStats(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -783,6 +784,47 @@ export class AdminController {
         success: true,
         data: allNotifications,
         unreadCount: allNotifications.filter(n => !n.isRead).length,
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async creditUserWallet(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const { amount, description } = req.body;
+
+      const user = await queryPostgresSingle('SELECT id, email FROM users WHERE id = $1', [id]);
+      if (!user) {
+        res.status(404).json({ success: false, error: 'User not found' });
+        return;
+      }
+
+      const creditAmount = Number(amount);
+      if (isNaN(creditAmount) || creditAmount <= 0 || creditAmount > 100000) {
+        res.status(400).json({ success: false, error: 'Amount must be between ₹1 and ₹1,00,000' });
+        return;
+      }
+
+      const refId = crypto.randomUUID();
+      const note = (description && String(description).trim()) || `Admin wallet credit of ₹${creditAmount.toFixed(2)}`;
+      const result = await WalletService.creditWallet(id, creditAmount, 'admin_credit', refId, note);
+
+      await queryPostgres(
+        `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
+         VALUES ($1, 'admin_credit_wallet', 'wallet', $2, $3)`,
+        [req.user?.userId, id, JSON.stringify({ amount: creditAmount, newBalance: result.balance, description: note, targetEmail: user.email })]
+      );
+
+      res.status(200).json({
+        success: true,
+        message: `Added ₹${creditAmount.toFixed(2)} to ${user.email || 'user'} wallet`,
+        data: {
+          userId: id,
+          balance: result.balance,
+          transactionId: result.transactionId,
+        },
       });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
