@@ -56,6 +56,7 @@ export async function runMigrations(closePool: boolean = true) {
       '027_prorated_subminute_billing.sql',
       '028_wallet_recharge_gst.sql',
       '029_update_shop_gem_images.sql',
+      '030_serve_gem_images_from_backend.sql',
     ];
 
     let appliedCount = 0;

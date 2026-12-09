@@ -3,6 +3,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import fs from 'fs';
 
@@ -203,6 +204,14 @@ app.use('/uploads/pooja', express.static(path.join(uploadDir, 'pooja')));
 app.use('/uploads/chat', express.static(path.join(uploadDir, 'chat')));
 app.use('/uploads/recordings', express.static(path.join(uploadDir, 'recordings')));
 app.use('/uploads/documents', express.static(path.join(uploadDir, 'documents')));
+
+// Static Astro Shop gem assets
+const __appDir = path.dirname(fileURLToPath(import.meta.url));
+const gemsAssetDir = fs.existsSync(path.join(__appDir, 'assets/gems'))
+  ? path.join(__appDir, 'assets/gems')
+  : path.resolve(process.cwd(), 'src/assets/gems');
+app.use('/gems', express.static(gemsAssetDir, { maxAge: '7d' }));
+app.use('/api/gems', express.static(gemsAssetDir, { maxAge: '7d' }));
 
 // Universal upload file serving with PostgreSQL database fallback
 // Ensures avatars, documents, certificates, and media survive Railway container redeployments

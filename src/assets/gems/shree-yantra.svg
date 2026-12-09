@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" width="800" height="600">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="45%" r="70%">
+      <stop offset="0%" stop-color="#FAF6EE" />
+      <stop offset="100%" stop-color="#E8DFCE" />
+    </radialGradient>
+    <radialGradient id="plateShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#5C4008" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#5C4008" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="goldPlate" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#FCE788" />
+      <stop offset="30%" stop-color="#EAB308" />
+      <stop offset="65%" stop-color="#CA8A04" />
+      <stop offset="100%" stop-color="#854D0E" />
+    </linearGradient>
+    <linearGradient id="goldInner" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FEF08A" />
+      <stop offset="50%" stop-color="#D97706" />
+      <stop offset="100%" stop-color="#FACC15" />
+    </linearGradient>
+  </defs>
+
+  <rect width="800" height="600" fill="url(#bg)" />
+  <ellipse cx="400" cy="495" rx="225" ry="28" fill="url(#plateShadow)" />
+
+  <!-- 24K Gold Plated Square Shree Yantra Plaque -->
+  <g transform="translate(400, 295)">
+    <rect x="-185" y="-185" width="370" height="370" rx="14" fill="url(#goldPlate)" stroke="#92400E" stroke-width="3" />
+    <rect x="-172" y="-172" width="344" height="344" rx="8" fill="none" stroke="#78350F" stroke-width="2" stroke-opacity="0.65" />
+
+    <!-- Bhupura Gates -->
+    <rect x="-152" y="-152" width="304" height="304" fill="none" stroke="#713F12" stroke-width="2.5" />
+    <rect x="-140" y="-140" width="280" height="280" fill="url(#goldInner)" fill-opacity="0.22" stroke="#713F12" stroke-width="1.5" />
+
+    <!-- Outer Rings & Lotus Petals -->
+    <circle cx="0" cy="0" r="126" fill="none" stroke="#713F12" stroke-width="2" />
+    <circle cx="0" cy="0" r="112" fill="none" stroke="#713F12" stroke-width="1.5" />
+    <circle cx="0" cy="0" r="95" fill="none" stroke="#713F12" stroke-width="1.5" />
+
+    <!-- Interlocking Sri Chakra Triangles -->
+    <polygon points="0,-88 76,50 -76,50" fill="none" stroke="#713F12" stroke-width="2.2" />
+    <polygon points="0,88 76,-50 -76,-50" fill="none" stroke="#713F12" stroke-width="2.2" />
+    <polygon points="0,-72 62,38 -62,38" fill="none" stroke="#713F12" stroke-width="1.8" />
+    <polygon points="0,72 62,-38 -62,-38" fill="none" stroke="#713F12" stroke-width="1.8" />
+    <polygon points="0,-54 46,28 -46,28" fill="none" stroke="#713F12" stroke-width="1.6" />
+    <polygon points="0,54 46,-28 -46,-28" fill="none" stroke="#713F12" stroke-width="1.6" />
+    <polygon points="0,-34 30,18 -30,18" fill="none" stroke="#713F12" stroke-width="1.4" />
+    <polygon points="0,34 30,-18 -30,-18" fill="none" stroke="#713F12" stroke-width="1.4" />
+
+    <!-- Central Bindu -->
+    <circle cx="0" cy="0" r="5" fill="#78350F" />
+    <!-- Subtle Top-Left Gold Shine -->
+    <line x1="-170" y1="-120" x2="-80" y2="-170" stroke="#FFFFFF" stroke-width="6" stroke-opacity="0.28" stroke-linecap="round" />
+  </g>
+</svg>
