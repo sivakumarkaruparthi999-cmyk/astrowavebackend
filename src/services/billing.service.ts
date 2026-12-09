@@ -188,8 +188,8 @@ export class BillingService {
         return {
           billingId: existingBilling.id,
           consultationId,
-          billedDurationSeconds: existingBilling.billed_duration_seconds,
-          billedMinutes: existingBilling.billed_minutes,
+          billedDurationSeconds: Number(existingBilling.billed_duration_seconds),
+          billedMinutes: Number(existingBilling.billed_minutes),
           grossAmount: Number(existingBilling.gross_amount),
           platformFee: Number(existingBilling.platform_fee),
           astrologerEarnings: Number(existingBilling.astrologer_earnings),
@@ -240,10 +240,6 @@ export class BillingService {
         reconciledSeconds = 0;
         isConnectedCall = false;
       }
-    } else if (!isConnectedCall && consultation.type === 'chat' && effectiveJoinedAt) {
-      // Completed chat with astrologer joined
-      reconciledSeconds = 60;
-      isConnectedCall = true;
     }
 
     // Cap reported duration strictly against actual elapsed wall-clock time since astrologer joined or started
@@ -334,8 +330,8 @@ export class BillingService {
     const result: BillingResult = {
       billingId: billingRecord.id,
       consultationId,
-      billedDurationSeconds: billingRecord.billed_duration_seconds,
-      billedMinutes: billingRecord.billed_minutes,
+      billedDurationSeconds: Number(billingRecord.billed_duration_seconds),
+      billedMinutes: Number(billingRecord.billed_minutes),
       grossAmount: Number(billingRecord.gross_amount),
       platformFee: Number(billingRecord.platform_fee),
       astrologerEarnings: Number(billingRecord.astrologer_earnings),
@@ -355,6 +351,7 @@ export class BillingService {
         _id: `sys_ended_${consultationId}`,
         consultationId,
         status: 'ENDED',
+        billedDurationSeconds: result.billedDurationSeconds,
         billedMinutes: result.billedMinutes,
         grossAmount: result.grossAmount,
         currency: result.currency,

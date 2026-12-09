@@ -53,6 +53,7 @@ export async function runMigrations(closePool: boolean = true) {
       '024_sync_approved_astrologers.sql',
       '025_ensure_verified_astrologer_profiles.sql',
       '026_credit_ratnasekhar_wallet_1000.sql',
+      '027_prorated_subminute_billing.sql',
     ];
 
     let appliedCount = 0;

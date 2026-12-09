@@ -124,8 +124,10 @@ export class PaymentsService {
         throw new Error('Consultation not found or unauthorized');
       }
       const ratePerMinute = Number(consultation.per_minute_rate) || (Number(consultation.hourly_rate) / 60) || 20;
-      const durationMins = Math.max(1, Math.ceil((consultation.duration_seconds || 60) / 60));
-      authoritativeAmount = Math.round(ratePerMinute * durationMins * 100) / 100;
+      const durationSeconds = Number(consultation.duration_seconds ?? 60);
+      authoritativeAmount = durationSeconds > 0
+        ? Math.round(((durationSeconds / 60) * ratePerMinute) * 100) / 100
+        : 0;
     } else {
       // Wallet top-up validation
       if (amount === undefined || amount === null || typeof amount !== 'number' || isNaN(amount)) {
