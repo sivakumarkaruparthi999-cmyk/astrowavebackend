@@ -54,6 +54,7 @@ export async function runMigrations(closePool: boolean = true) {
       '025_ensure_verified_astrologer_profiles.sql',
       '026_credit_ratnasekhar_wallet_1000.sql',
       '027_prorated_subminute_billing.sql',
+      '028_wallet_recharge_gst.sql',
     ];
 
     let appliedCount = 0;

@@ -8,6 +8,13 @@ import {
   verifyWebhookSignature,
 } from '../config/razorpay.js';
 import { WalletService } from './wallet.service.js';
+import {
+  calculateWalletRechargeBreakdown,
+  formatWalletCreditDescription,
+  isWalletRechargePurpose,
+  recordWalletRechargeInvoice,
+  WALLET_RECHARGE_GST_PERCENT,
+} from '../utils/gst.js';
 
 /**
  * Parse a Razorpay SDK error object into a readable string.
@@ -101,6 +108,9 @@ export class PaymentsService {
           orderId: existing.order_id,
           razorpayOrderId: existing.order_id,
           amount: Number(existing.amount),
+          baseAmount: Number(existing.base_amount ?? existing.amount),
+          gstAmount: Number(existing.gst_amount ?? 0),
+          gstRate: existing.gst_amount && Number(existing.gst_amount) > 0 ? WALLET_RECHARGE_GST_PERCENT : 0,
           currency: existing.currency,
           status: existing.status,
           keyId: getRazorpayKeyId(),
@@ -109,6 +119,9 @@ export class PaymentsService {
     }
 
     let authoritativeAmount: number;
+    let baseAmountForRecord: number;
+    let gstAmountForRecord = 0;
+    const isRecharge = isWalletRechargePurpose(purpose);
 
     // Authoritative amount calculation based on business intent
     if (purpose === 'consultation' && consultationId) {
@@ -128,6 +141,7 @@ export class PaymentsService {
       authoritativeAmount = durationSeconds > 0
         ? Math.round(((durationSeconds / 60) * ratePerMinute) * 100) / 100
         : 0;
+      baseAmountForRecord = authoritativeAmount;
     } else {
       // Wallet top-up validation
       if (amount === undefined || amount === null || typeof amount !== 'number' || isNaN(amount)) {
@@ -142,7 +156,8 @@ export class PaymentsService {
       if (amount > 100000) {
         throw new Error('Recharge amount exceeds maximum limit of ₹100,000');
       }
-      authoritativeAmount = Math.round(amount * 100) / 100;
+      baseAmountForRecord = Math.round(amount * 100) / 100;
+      authoritativeAmount = baseAmountForRecord;
     }
 
     // Apply coupon discount if provided
@@ -162,7 +177,16 @@ export class PaymentsService {
           discount = Number(coupon.discount_value);
         }
         authoritativeAmount = Math.max(1, Math.round((authoritativeAmount - discount) * 100) / 100);
+        baseAmountForRecord = authoritativeAmount;
       }
+    }
+
+    // Automatically add 18% GST on wallet recharge
+    if (isRecharge) {
+      const breakdown = calculateWalletRechargeBreakdown(baseAmountForRecord);
+      baseAmountForRecord = breakdown.baseAmount;
+      gstAmountForRecord = breakdown.gstAmount;
+      authoritativeAmount = breakdown.totalAmount;
     }
 
     // Convert INR to paise for Razorpay API (e.g. ₹500 = 50000 paise)
@@ -220,20 +244,27 @@ export class PaymentsService {
     }
 
     // Persist payment order record in PostgreSQL
+    const defaultDesc = isRecharge
+      ? `Wallet Recharge ₹${baseAmountForRecord.toFixed(2)} + 18% GST ₹${gstAmountForRecord.toFixed(2)}`
+      : 'Consultation Payment';
+
     const payment = await queryPostgresSingle(
       `INSERT INTO payments (
-        user_id, order_id, amount, currency, status,
-        gateway, idempotency_key, description
+        user_id, order_id, amount, base_amount, gst_amount, purpose,
+        currency, status, gateway, idempotency_key, description
       )
-      VALUES ($1, $2, $3, $4, 'pending', 'razorpay', $5, $6)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', 'razorpay', $8, $9)
       RETURNING *`,
       [
         userId,
         rzpOrderId,
         authoritativeAmount,
+        baseAmountForRecord,
+        gstAmountForRecord,
+        purpose,
         upperCurrency,
         idempotencyKey || null,
-        description || (purpose === 'wallet_topup' ? 'Wallet Top-up' : 'Consultation Payment'),
+        description || defaultDesc,
       ]
     );
 
@@ -249,6 +280,9 @@ export class PaymentsService {
       orderId: payment.order_id,
       razorpayOrderId: payment.order_id,
       amount: Number(payment.amount),
+      baseAmount: Number(payment.base_amount ?? payment.amount),
+      gstAmount: Number(payment.gst_amount ?? 0),
+      gstRate: gstAmountForRecord > 0 ? WALLET_RECHARGE_GST_PERCENT : 0,
       currency: payment.currency,
       status: payment.status,
       keyId: getRazorpayKeyId(),
@@ -391,14 +425,29 @@ export class PaymentsService {
       client.release();
     }
 
-    // Credit user wallet atomically with row-locking and idempotency check
+    // Credit user wallet atomically with base recharge amount (excluding GST)
+    const totalPaidAmount = Number(payment.amount);
+    const creditAmount = Number(payment.base_amount ?? totalPaidAmount);
+    const gstAmount = Number(payment.gst_amount ?? 0);
+
     const creditResult = await WalletService.creditWallet(
       userId,
-      Number(payment.amount),
+      creditAmount,
       'wallet_recharge',
       payment.id,
-      `Wallet recharge of ₹${Number(payment.amount).toFixed(2)} via Razorpay (${finalPaymentId})`
+      formatWalletCreditDescription(creditAmount, gstAmount, totalPaidAmount, finalPaymentId)
     );
+
+    if (gstAmount > 0) {
+      await recordWalletRechargeInvoice({
+        paymentId: payment.id,
+        userId,
+        baseAmount: creditAmount,
+        gstAmount,
+        totalAmount: totalPaidAmount,
+        currency: payment.currency || 'INR',
+      });
+    }
 
     // Record audit log entry
     await queryPostgres(
@@ -410,7 +459,9 @@ export class PaymentsService {
         JSON.stringify({
           orderId: authoritativeOrderId,
           paymentId: finalPaymentId,
-          amount: Number(payment.amount),
+          amount: totalPaidAmount,
+          baseAmount: creditAmount,
+          gstAmount,
           status: 'paid',
         }),
       ]
@@ -419,7 +470,7 @@ export class PaymentsService {
     return {
       orderId: authoritativeOrderId,
       paymentId: finalPaymentId,
-      amount: Number(payment.amount),
+      amount: totalPaidAmount,
       newBalance: creditResult.balance,
       alreadyPaid: false,
     };

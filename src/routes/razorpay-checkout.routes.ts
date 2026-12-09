@@ -9,6 +9,13 @@ import {
 import { queryPostgres, queryPostgresSingle } from '../config/db.js';
 import { WalletService } from '../services/wallet.service.js';
 import { authenticate, AuthenticatedRequest } from '../middleware/auth.middleware.js';
+import {
+  calculateWalletRechargeBreakdown,
+  formatWalletCreditDescription,
+  isWalletRechargePurpose,
+  recordWalletRechargeInvoice,
+  WALLET_RECHARGE_GST_PERCENT,
+} from '../utils/gst.js';
 
 const router = Router();
 
@@ -47,16 +54,27 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
 
   // 4. Validate and enforce amount limits: integer between 100 paise (₹1) and 10,000,000 paise (₹100,000)
   let finalAmountSubunits: number;
+  let baseAmountInr: number | null = null;
+  let gstAmountInr = 0;
+  const purpose = String(notes?.purpose || req.body?.purpose || '').trim();
+  const isRecharge = isWalletRechargePurpose(purpose);
   const internalOrderId = notes?.order_id || req.body?.order_id;
 
   if (internalOrderId) {
-    const existingOrder = await queryPostgresSingle<{ amount: number; currency: string }>(
-      'SELECT amount, currency FROM payments WHERE id::text = $1 OR order_id = $1',
+    const existingOrder = await queryPostgresSingle<{
+      amount: number;
+      base_amount: number | null;
+      gst_amount: number | null;
+      currency: string;
+    }>(
+      'SELECT amount, base_amount, gst_amount, currency FROM payments WHERE id::text = $1 OR order_id = $1',
       [internalOrderId]
     ).catch(() => null);
 
     if (existingOrder && existingOrder.amount) {
       finalAmountSubunits = Math.round(Number(existingOrder.amount) * 100);
+      baseAmountInr = Number(existingOrder.base_amount ?? existingOrder.amount);
+      gstAmountInr = Number(existingOrder.gst_amount ?? 0);
     } else {
       if (typeof amount !== 'number' || !Number.isInteger(amount) || amount < 100 || amount > 10000000) {
         res.status(400).json({
@@ -64,7 +82,15 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
         });
         return;
       }
-      finalAmountSubunits = amount;
+      if (isRecharge) {
+        const breakdown = calculateWalletRechargeBreakdown(amount / 100);
+        baseAmountInr = breakdown.baseAmount;
+        gstAmountInr = breakdown.gstAmount;
+        finalAmountSubunits = Math.round(breakdown.totalAmount * 100);
+      } else {
+        baseAmountInr = amount / 100;
+        finalAmountSubunits = amount;
+      }
     }
   } else {
     if (typeof amount !== 'number' || !Number.isInteger(amount) || amount < 100 || amount > 10000000) {
@@ -73,7 +99,15 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
       });
       return;
     }
-    finalAmountSubunits = amount;
+    if (isRecharge) {
+      const breakdown = calculateWalletRechargeBreakdown(amount / 100);
+      baseAmountInr = breakdown.baseAmount;
+      gstAmountInr = breakdown.gstAmount;
+      finalAmountSubunits = Math.round(breakdown.totalAmount * 100);
+    } else {
+      baseAmountInr = amount / 100;
+      finalAmountSubunits = amount;
+    }
   }
 
   // 5. Sanitize receipt (internal reference, max 40 characters)
@@ -151,28 +185,41 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
 
   // 8. Persist order id against internal order in PostgreSQL tied strictly to authenticated user
   try {
+    const totalAmountInr = finalAmountSubunits / 100;
+    const baseCreditInr = baseAmountInr ?? totalAmountInr;
+    const desc =
+      isRecharge && gstAmountInr > 0
+        ? `Wallet Recharge ₹${baseCreditInr.toFixed(2)} + 18% GST ₹${gstAmountInr.toFixed(2)}`
+        : `Standard Checkout Order ${rzpOrder.id}`;
+
     await queryPostgres(
       `INSERT INTO payments (
-        user_id, order_id, amount, currency, status, gateway, description
+        user_id, order_id, amount, base_amount, gst_amount, purpose, currency, status, gateway, description
       )
-      VALUES ($1, $2, $3, $4, 'pending', 'razorpay', $5)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', 'razorpay', $8)
       ON CONFLICT (order_id) DO NOTHING`,
       [
         userId,
         rzpOrder.id,
-        finalAmountSubunits / 100, // INR decimal
+        totalAmountInr,
+        baseCreditInr,
+        gstAmountInr,
+        purpose || null,
         upperCurrency,
-        `Standard Checkout Order ${rzpOrder.id}`,
+        desc,
       ]
     );
   } catch (dbErr) {
     console.warn('[Payments DB] Notice: payment record persistence error:', dbErr);
   }
 
-  // 9. Return standard response including rotatable key_id for frontend
+  // 9. Return standard response including rotatable key_id and GST breakdown for frontend
   res.status(200).json({
     order_id: rzpOrder.id,
     amount: rzpOrder.amount,
+    base_amount: Math.round((baseAmountInr ?? finalAmountSubunits / 100) * 100),
+    gst_amount: Math.round(gstAmountInr * 100),
+    gst_rate: gstAmountInr > 0 ? WALLET_RECHARGE_GST_PERCENT : 0,
     currency: rzpOrder.currency,
     key_id: getRazorpayKeyId(),
   });
@@ -214,10 +261,14 @@ async function handleVerifyPayment(req: AuthenticatedRequest, res: Response): Pr
     status: string;
     user_id: string;
     amount: number;
+    base_amount: number | null;
+    gst_amount: number | null;
+    currency: string;
     payment_id: string;
-  }>('SELECT id, status, user_id, amount, payment_id FROM payments WHERE order_id = $1', [
-    razorpay_order_id,
-  ]);
+  }>(
+    'SELECT id, status, user_id, amount, base_amount, gst_amount, currency, payment_id FROM payments WHERE order_id = $1',
+    [razorpay_order_id]
+  );
 
   if (!existingPayment) {
     res.status(404).json({ error: 'Order not found' });
@@ -272,25 +323,46 @@ async function handleVerifyPayment(req: AuthenticatedRequest, res: Response): Pr
       [razorpay_payment_id, razorpay_signature, razorpay_order_id]
     );
 
-    // Settle wallet credit to owner
+    // Settle wallet credit to owner (base recharge amount excluding GST)
+    const totalPaidAmount = Number(existingPayment.amount);
+    const creditAmount = Number(existingPayment.base_amount ?? totalPaidAmount);
+    const gstAmount = Number(existingPayment.gst_amount ?? 0);
+
     if (existingPayment.user_id) {
       await WalletService.creditWallet(
         existingPayment.user_id,
-        Number(existingPayment.amount),
+        creditAmount,
         'wallet_recharge',
         existingPayment.id,
-        `Wallet recharge via Razorpay Checkout (${razorpay_payment_id})`
+        formatWalletCreditDescription(creditAmount, gstAmount, totalPaidAmount, razorpay_payment_id)
       ).catch((creditErr) => console.error('[WalletCredit] Warning:', creditErr));
+
+      if (gstAmount > 0) {
+        await recordWalletRechargeInvoice({
+          paymentId: existingPayment.id,
+          userId: existingPayment.user_id,
+          baseAmount: creditAmount,
+          gstAmount,
+          totalAmount: totalPaidAmount,
+          currency: existingPayment.currency || 'INR',
+        });
+      }
     }
   } catch (dbErr) {
     console.error('[Payments DB] Error updating paid status:', dbErr);
   }
+
+  const verifiedCreditAmount = Number(existingPayment.base_amount ?? existingPayment.amount);
+  const verifiedGstAmount = Number(existingPayment.gst_amount ?? 0);
 
   res.status(200).json({
     status: 'success',
     message: 'Payment verified successfully',
     order_id: razorpay_order_id,
     payment_id: razorpay_payment_id,
+    wallet_credited: verifiedCreditAmount,
+    gst_amount: verifiedGstAmount,
+    total_amount: Number(existingPayment.amount),
   });
 }
 
