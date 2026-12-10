@@ -763,11 +763,22 @@ export class AuthController {
       const userId = req.user?.userId;
       const user = await queryPostgresSingle(
         `SELECT u.id, u.email, u.phone, u.role, u.status, u.is_verified, u.created_at,
-                p.full_name, p.avatar_url, p.gender, p.date_of_birth, p.time_of_birth, p.place_of_birth, p.bio,
+                p.full_name, p.avatar_url, p.gender,
+                COALESCE(p.date_of_birth, ukp.birth_date) AS date_of_birth,
+                COALESCE(p.time_of_birth, ukp.birth_time) AS time_of_birth,
+                COALESCE(p.place_of_birth, ukp.birth_place) AS place_of_birth,
+                p.bio,
                 w.balance AS wallet_balance
          FROM users u
          LEFT JOIN profiles p ON u.id = p.id
          LEFT JOIN wallets w ON u.id = w.user_id
+         LEFT JOIN LATERAL (
+           SELECT birth_date, birth_time, birth_place
+           FROM user_kundli_profiles
+           WHERE user_id = u.id
+           ORDER BY created_at DESC
+           LIMIT 1
+         ) ukp ON true
          WHERE u.id = $1`,
         [userId]
       );

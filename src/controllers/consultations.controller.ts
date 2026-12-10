@@ -86,10 +86,30 @@ export class ConsultationsController {
       );
 
       if (existing) {
+        const existingDetails = await queryPostgresSingle(
+          `SELECT p.full_name, p.avatar_url,
+                  COALESCE(p.date_of_birth, ukp.birth_date) AS date_of_birth,
+                  COALESCE(p.time_of_birth, ukp.birth_time) AS time_of_birth,
+                  COALESCE(p.place_of_birth, ukp.birth_place) AS place_of_birth
+           FROM users u
+           LEFT JOIN profiles p ON u.id = p.id
+           LEFT JOIN LATERAL (
+             SELECT birth_date, birth_time, birth_place
+             FROM user_kundli_profiles
+             WHERE user_id = u.id
+             ORDER BY created_at DESC
+             LIMIT 1
+           ) ukp ON true
+           WHERE u.id = $1`,
+          [userId]
+        );
+        const formattedDob = existingDetails?.date_of_birth
+          ? new Date(existingDetails.date_of_birth).toISOString().split('T')[0]
+          : null;
+
         if (existing.state === 'REQUESTED') {
           const io = getSocketServer();
           if (io) {
-            const userProfile = await queryPostgresSingle('SELECT full_name FROM profiles WHERE id = $1', [userId]);
             const socketPayload = {
               id: existing.id,
               consultationId: existing.id,
@@ -98,7 +118,11 @@ export class ConsultationsController {
               senderId: userId,
               user_id: userId,
               customer_id: userId,
-              customerName: userProfile?.full_name || 'Customer',
+              customerName: existingDetails?.full_name || 'Customer',
+              customerDob: formattedDob,
+              customer_dob: formattedDob,
+              customerBirthTime: existingDetails?.time_of_birth || null,
+              customerBirthPlace: existingDetails?.place_of_birth || null,
               astrologerId: astrologerId,
               type: existing.type || type,
               status: 'REQUESTED',
@@ -112,7 +136,13 @@ export class ConsultationsController {
         res.status(200).json({
           success: true,
           message: 'Existing ongoing or requested consultation resumed',
-          data: existing,
+          data: {
+            ...existing,
+            customer_name: existingDetails?.full_name || undefined,
+            customer_dob: formattedDob,
+            customer_birth_time: existingDetails?.time_of_birth || null,
+            customer_birth_place: existingDetails?.place_of_birth || null,
+          },
         });
         return;
       }
@@ -131,9 +161,28 @@ export class ConsultationsController {
       );
       const isCurrentlyEngaged = Boolean(astrologer.is_busy || activeConsultation);
 
-      // Customer profile for rich notification
-      const userProfile = await queryPostgresSingle('SELECT full_name, avatar_url FROM profiles WHERE id = $1', [userId]);
+      // Customer profile for rich notification & astrologer birth-details preview
+      const userProfile = await queryPostgresSingle(
+        `SELECT p.full_name, p.avatar_url,
+                COALESCE(p.date_of_birth, ukp.birth_date) AS date_of_birth,
+                COALESCE(p.time_of_birth, ukp.birth_time) AS time_of_birth,
+                COALESCE(p.place_of_birth, ukp.birth_place) AS place_of_birth
+         FROM users u
+         LEFT JOIN profiles p ON u.id = p.id
+         LEFT JOIN LATERAL (
+           SELECT birth_date, birth_time, birth_place
+           FROM user_kundli_profiles
+           WHERE user_id = u.id
+           ORDER BY created_at DESC
+           LIMIT 1
+         ) ukp ON true
+         WHERE u.id = $1`,
+        [userId]
+      );
       const customerName = userProfile?.full_name || 'Customer';
+      const customerDob = userProfile?.date_of_birth
+        ? new Date(userProfile.date_of_birth).toISOString().split('T')[0]
+        : null;
 
       // Create notification for astrologer in database
       await queryPostgres(
@@ -142,7 +191,7 @@ export class ConsultationsController {
         [
           astrologerId,
           `${customerName} is requesting a ${type} consultation with you.`,
-          JSON.stringify({ consultationId: consultation.id, customerName, type }),
+          JSON.stringify({ consultationId: consultation.id, customerName, customerDob, type }),
         ]
       );
 
@@ -158,6 +207,10 @@ export class ConsultationsController {
           user_id: userId,
           customer_id: userId,
           customerName: customerName,
+          customerDob: customerDob,
+          customer_dob: customerDob,
+          customerBirthTime: userProfile?.time_of_birth || null,
+          customerBirthPlace: userProfile?.place_of_birth || null,
           astrologerId: astrologerId,
           type: type,
           status: 'REQUESTED',
@@ -174,6 +227,8 @@ export class ConsultationsController {
             consultationId: consultation.id,
             customerId: userId,
             customerName: customerName,
+            customerDob: customerDob,
+            customer_dob: customerDob,
             type: type,
             waitingNotice: `${customerName} is waiting for you! (Requested: ${type.toUpperCase()})`,
             activeType: activeConsultation?.type || 'call',
@@ -347,9 +402,19 @@ export class ConsultationsController {
       const consultation = await queryPostgresSingle(
         `SELECT c.*,
                 cp.full_name AS customer_name, cp.avatar_url AS customer_avatar,
+                COALESCE(cp.date_of_birth, ukp.birth_date) AS customer_dob,
+                COALESCE(cp.time_of_birth, ukp.birth_time) AS customer_birth_time,
+                COALESCE(cp.place_of_birth, ukp.birth_place) AS customer_birth_place,
                 ap.display_name AS astrologer_name, app.avatar_url AS astrologer_avatar
          FROM consultations c
          LEFT JOIN profiles cp ON c.user_id = cp.id
+         LEFT JOIN LATERAL (
+           SELECT birth_date, birth_time, birth_place
+           FROM user_kundli_profiles
+           WHERE user_id = c.user_id
+           ORDER BY created_at DESC
+           LIMIT 1
+         ) ukp ON true
          LEFT JOIN astrologer_profiles ap ON c.astrologer_id = ap.id
          LEFT JOIN profiles app ON c.astrologer_id = app.id
          WHERE c.id = $1`,
@@ -386,9 +451,19 @@ export class ConsultationsController {
       let sql = `
         SELECT c.*,
                cp.full_name AS customer_name, cp.avatar_url AS customer_avatar,
+               COALESCE(cp.date_of_birth, ukp.birth_date) AS customer_dob,
+               COALESCE(cp.time_of_birth, ukp.birth_time) AS customer_birth_time,
+               COALESCE(cp.place_of_birth, ukp.birth_place) AS customer_birth_place,
                ap.display_name AS astrologer_name, app.avatar_url AS astrologer_avatar
         FROM consultations c
         LEFT JOIN profiles cp ON c.user_id = cp.id
+        LEFT JOIN LATERAL (
+          SELECT birth_date, birth_time, birth_place
+          FROM user_kundli_profiles
+          WHERE user_id = c.user_id
+          ORDER BY created_at DESC
+          LIMIT 1
+        ) ukp ON true
         LEFT JOIN astrologer_profiles ap ON c.astrologer_id = ap.id
         LEFT JOIN profiles app ON c.astrologer_id = app.id
       `;

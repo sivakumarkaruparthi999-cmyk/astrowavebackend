@@ -896,11 +896,36 @@ export function initSocketServer(io: SocketIOServer) {
           event: 'call_invited',
         });
 
+        const customerProfile = await queryPostgresSingle(
+          `SELECT p.full_name,
+                  COALESCE(p.date_of_birth, ukp.birth_date) AS date_of_birth,
+                  COALESCE(p.time_of_birth, ukp.birth_time) AS time_of_birth,
+                  COALESCE(p.place_of_birth, ukp.birth_place) AS place_of_birth
+           FROM users u
+           LEFT JOIN profiles p ON u.id = p.id
+           LEFT JOIN LATERAL (
+             SELECT birth_date, birth_time, birth_place
+             FROM user_kundli_profiles
+             WHERE user_id = u.id
+             ORDER BY created_at DESC
+             LIMIT 1
+           ) ukp ON true
+           WHERE u.id = $1`,
+          [consultation.user_id]
+        );
+        const customerDob = customerProfile?.date_of_birth
+          ? new Date(customerProfile.date_of_birth).toISOString().split('T')[0]
+          : null;
+
         const invitePayload = {
           consultationId,
           sessionId: effectiveSessionId,
           callerId: effectiveCallerId,
-          callerName: callerName || (effectiveCallerId === consultation.user_id ? 'Customer' : 'Astrologer'),
+          callerName: callerName || (effectiveCallerId === consultation.user_id ? (customerProfile?.full_name || 'Customer') : 'Astrologer'),
+          customerDob,
+          customer_dob: customerDob,
+          customerBirthTime: customerProfile?.time_of_birth || null,
+          customerBirthPlace: customerProfile?.place_of_birth || null,
           type,
           status: 'ringing',
           timestamp: new Date().toISOString(),
