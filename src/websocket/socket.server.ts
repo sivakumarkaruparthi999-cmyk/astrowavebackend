@@ -918,15 +918,62 @@ export function initSocketServer(io: SocketIOServer) {
           ? new Date(customerProfile.date_of_birth).toISOString().split('T')[0]
           : null;
 
+        // If customer is calling an astrologer who is already in another call/chat, queue the call instead of ringing over their live call
+        if (effectiveCallerId === consultation.user_id) {
+          const activeOther = await queryPostgresSingle(
+            `SELECT id, type FROM consultations WHERE astrologer_id = $1 AND state IN ('ACTIVE', 'ACCEPTED') AND id != $2 LIMIT 1`,
+            [consultation.astrologer_id, consultationId]
+          );
+          if (activeOther) {
+            const queueCountRes = await queryPostgresSingle(
+              `SELECT COUNT(*)::int AS pos FROM consultations WHERE astrologer_id = $1 AND state = 'REQUESTED'`,
+              [consultation.astrologer_id]
+            );
+            const queuePosition = Math.max(1, Number(queueCountRes?.pos || 1));
+
+            io.to(`user_${consultation.astrologer_id}`).emit('user_waiting_alert', {
+              consultationId,
+              customerId: consultation.user_id,
+              customerName: callerName || customerProfile?.full_name || 'Customer',
+              customerDob,
+              customer_dob: customerDob,
+              type,
+              waitingNotice: `${callerName || customerProfile?.full_name || 'Customer'} is waiting in queue for a return ${type.toUpperCase()} call!`,
+              activeType: activeOther.type || 'call',
+              createdAt: new Date().toISOString(),
+            });
+
+            const queuedPayload = {
+              consultationId,
+              sessionId: effectiveSessionId,
+              queuePosition,
+              message: 'Astrologer is currently in another call. You are in queue for a return call.',
+            };
+            socket.emit('call_queued', queuedPayload);
+            io.to(`user_${consultation.user_id}`).emit('call_queued', queuedPayload);
+            if (callback) callback({ success: true, queued: true, queuePosition, sessionId: effectiveSessionId });
+            return;
+          }
+        }
+
+        const astroProfile = effectiveCallerId === consultation.astrologer_id
+          ? await queryPostgresSingle('SELECT display_name FROM astrologer_profiles WHERE id = $1', [consultation.astrologer_id])
+          : null;
+
         const invitePayload = {
           consultationId,
           sessionId: effectiveSessionId,
           callerId: effectiveCallerId,
-          callerName: callerName || (effectiveCallerId === consultation.user_id ? (customerProfile?.full_name || 'Customer') : 'Astrologer'),
+          callerName:
+            callerName ||
+            (effectiveCallerId === consultation.user_id
+              ? (customerProfile?.full_name || 'Customer')
+              : (astroProfile?.display_name || 'Astrologer')),
           customerDob,
           customer_dob: customerDob,
           customerBirthTime: customerProfile?.time_of_birth || null,
           customerBirthPlace: customerProfile?.place_of_birth || null,
+          isReturnCall: effectiveCallerId === consultation.astrologer_id,
           type,
           status: 'ringing',
           timestamp: new Date().toISOString(),

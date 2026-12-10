@@ -304,6 +304,19 @@ export class ConsultationsController {
           });
         }
 
+        const [activeOther, queuePosRes] = await Promise.all([
+          queryPostgresSingle(
+            `SELECT id, type FROM consultations WHERE astrologer_id = $1 AND state IN ('ACTIVE', 'ACCEPTED') AND id != $2 LIMIT 1`,
+            [astrologerId, existing.id]
+          ),
+          queryPostgresSingle(
+            `SELECT COUNT(*)::int AS pos FROM consultations WHERE astrologer_id = $1 AND state = 'REQUESTED' AND created_at <= $2`,
+            [astrologerId, existing.created_at || new Date()]
+          ),
+        ]);
+        const isBusyWithOther = Boolean(astrologer.is_busy && activeOther) || Boolean(activeOther);
+        const queuePosition = Math.max(1, Number(queuePosRes?.pos || 1));
+
         if (existing.state === 'REQUESTED') {
           const io = getSocketServer();
           if (io) {
@@ -328,6 +341,19 @@ export class ConsultationsController {
             };
             io.to(`user_${astrologerId}`).emit('consultation_requested', socketPayload);
             io.to(`user_${astrologerId}`).emit('incoming_consultation', socketPayload);
+            if (isBusyWithOther) {
+              io.to(`user_${astrologerId}`).emit('user_waiting_alert', {
+                consultationId: existing.id,
+                customerId: userId,
+                customerName: existingDetails?.full_name || 'Customer',
+                customerDob: formattedDob,
+                customer_dob: formattedDob,
+                type: existing.type || type,
+                waitingNotice: `${existingDetails?.full_name || 'Customer'} is waiting for a return ${(existing.type || type).toUpperCase()}!`,
+                activeType: activeOther?.type || 'call',
+                createdAt: existing.created_at || new Date().toISOString(),
+              });
+            }
           }
         }
         res.status(200).json({
@@ -339,6 +365,8 @@ export class ConsultationsController {
             customer_dob: formattedDob,
             customer_birth_time: existingDetails?.time_of_birth || null,
             customer_birth_place: existingDetails?.place_of_birth || null,
+            astrologer_is_busy: isBusyWithOther,
+            queue_position: queuePosition,
           },
         });
         return;
@@ -446,24 +474,31 @@ export class ConsultationsController {
             createdAt: consultation.created_at || new Date().toISOString(),
           });
         }
+      }
 
-        // Broadcast astrologer status change with updated waiting count
-        const countRes = await queryPostgresSingle(
-          `SELECT COUNT(*)::int AS count FROM consultations WHERE astrologer_id = $1 AND state = 'REQUESTED'`,
-          [astrologerId]
-        );
+      const countRes = await queryPostgresSingle(
+        `SELECT COUNT(*)::int AS count FROM consultations WHERE astrologer_id = $1 AND state = 'REQUESTED'`,
+        [astrologerId]
+      );
+      const queuePosition = Math.max(1, Number(countRes?.count || 1));
+
+      if (io) {
         io.emit('astrologer_status_changed', {
           astrologerId,
           isBusy: isCurrentlyEngaged,
           activeConsultationType: activeConsultation?.type || type,
-          waitingUsersCount: Number(countRes?.count || 1),
+          waitingUsersCount: queuePosition,
         });
       }
 
       res.status(201).json({
         success: true,
         message: 'Consultation requested successfully',
-        data: consultation,
+        data: {
+          ...consultation,
+          astrologer_is_busy: isCurrentlyEngaged,
+          queue_position: queuePosition,
+        },
       });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
@@ -616,7 +651,17 @@ export class ConsultationsController {
                 COALESCE(cp.date_of_birth, ukp.birth_date) AS customer_dob,
                 COALESCE(cp.time_of_birth, ukp.birth_time) AS customer_birth_time,
                 COALESCE(cp.place_of_birth, ukp.birth_place) AS customer_birth_place,
-                ap.display_name AS astrologer_name, app.avatar_url AS astrologer_avatar
+                ap.display_name AS astrologer_name, app.avatar_url AS astrologer_avatar,
+                (EXISTS (
+                  SELECT 1 FROM consultations ac
+                  WHERE ac.astrologer_id = c.astrologer_id
+                    AND ac.state IN ('ACTIVE', 'ACCEPTED')
+                    AND ac.id != c.id
+                )) AS astrologer_is_busy,
+                (SELECT COUNT(*)::int FROM consultations q
+                 WHERE q.astrologer_id = c.astrologer_id
+                   AND q.state = 'REQUESTED'
+                   AND q.created_at <= c.created_at) AS queue_position
          FROM consultations c
          LEFT JOIN profiles cp ON c.user_id = cp.id
          LEFT JOIN LATERAL (
