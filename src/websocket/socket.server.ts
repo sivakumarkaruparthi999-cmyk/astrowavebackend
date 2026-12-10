@@ -885,7 +885,8 @@ export function initSocketServer(io: SocketIOServer) {
     // 3. Call Reject
     socket.on('call_reject', async (data) => {
       const { consultationId, sessionId, reason = 'declined' } = data || {};
-      const consultation = await validateCallParticipant(consultationId, userId);
+      const activeUserId = socket.userId || userId;
+      const consultation = await validateCallParticipant(consultationId, activeUserId);
       if (!consultation) return;
 
       await CallsService.logCallSession({
@@ -901,6 +902,10 @@ export function initSocketServer(io: SocketIOServer) {
       const rejectPayload = { consultationId, sessionId, reason, timestamp: new Date().toISOString() };
       io.to(`consultation_${consultationId}`).emit('call_reject', rejectPayload);
       io.to(`consultation_${consultationId}`).emit('call_rejected', rejectPayload);
+      io.to(`user_${consultation.user_id}`).emit('call_reject', rejectPayload);
+      io.to(`user_${consultation.user_id}`).emit('call_rejected', rejectPayload);
+      io.to(`user_${consultation.astrologer_id}`).emit('call_reject', rejectPayload);
+      io.to(`user_${consultation.astrologer_id}`).emit('call_rejected', rejectPayload);
     });
 
     const emitToPeerInConsultation = (
@@ -1019,8 +1024,25 @@ export function initSocketServer(io: SocketIOServer) {
     // 8. Call End & Authoritative Finalization
     const handleCallEnd = async (data: any) => {
       const { consultationId, sessionId, durationSeconds } = data || {};
-      const consultation = await validateCallParticipant(consultationId, userId);
+      const activeUserId = socket.userId || userId;
+      const consultation = await validateCallParticipant(consultationId, activeUserId);
       if (!consultation) return;
+
+      const immediateEndPayload = {
+        consultationId,
+        sessionId,
+        endedBy: activeUserId || consultation.user_id,
+        durationSeconds: Number(durationSeconds) || 0,
+        timestamp: new Date().toISOString(),
+      };
+
+      // Dismiss incoming ringing / invite UI on both user rooms immediately
+      io.to(`consultation_${consultationId}`).emit('call_end', immediateEndPayload);
+      io.to(`consultation_${consultationId}`).emit('call_ended', immediateEndPayload);
+      io.to(`user_${consultation.user_id}`).emit('call_end', immediateEndPayload);
+      io.to(`user_${consultation.user_id}`).emit('call_ended', immediateEndPayload);
+      io.to(`user_${consultation.astrologer_id}`).emit('call_end', immediateEndPayload);
+      io.to(`user_${consultation.astrologer_id}`).emit('call_ended', immediateEndPayload);
 
       try {
         const session = await CallsService.logCallSession({
@@ -1037,21 +1059,10 @@ export function initSocketServer(io: SocketIOServer) {
         const finalDuration = session.durationSeconds || durationSeconds || 0;
         await BillingService.endAndBillConsultation({
           consultationId,
-          callerUserId: userId || consultation.user_id,
-          callerRole: userRole,
+          callerUserId: activeUserId || consultation.user_id,
+          callerRole: socket.userRole || userRole,
           durationSeconds: finalDuration,
         });
-
-        const endPayload = {
-          consultationId,
-          sessionId,
-          endedBy: userId || consultation.user_id,
-          durationSeconds: finalDuration,
-          timestamp: new Date().toISOString(),
-        };
-
-        io.to(`consultation_${consultationId}`).emit('call_end', endPayload);
-        io.to(`consultation_${consultationId}`).emit('call_ended', endPayload);
       } catch (err) {
         console.error('[Socket.IO] Error ending call session:', err);
       }
