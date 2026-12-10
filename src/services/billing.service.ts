@@ -1,6 +1,6 @@
 import { queryPostgres, queryPostgresSingle } from '../config/db.js';
 import { CallSession } from '../models/mongo/CallSession.js';
-import { getSocketServer } from '../websocket/socket.server.js';
+import { getSocketServer, markConsultationEnded } from '../websocket/socket.server.js';
 import { Server as SocketIOServer } from 'socket.io';
 import mongoose from 'mongoose';
 
@@ -115,8 +115,14 @@ export class BillingService {
                   endedBy: 'system',
                   timestamp: new Date().toISOString(),
                 };
-                effectiveIo.to(`consultation_${consultation_id}`).emit('call_end', endPayload);
-                effectiveIo.to(`consultation_${consultation_id}`).emit('call_ended', endPayload);
+                effectiveIo.to(`consultation_${consultation_id}`)
+                  .to(`user_${user_id}`)
+                  .to(`user_${astrologer_id}`)
+                  .emit('call_end', endPayload);
+                effectiveIo.to(`consultation_${consultation_id}`)
+                  .to(`user_${user_id}`)
+                  .to(`user_${astrologer_id}`)
+                  .emit('call_ended', endPayload);
               }
 
               // Auto-settle remaining usage
@@ -180,6 +186,7 @@ export class BillingService {
 
     // If consultation already ended and billed, return existing billing
     if (consultation.state === 'ENDED') {
+      markConsultationEnded(consultationId);
       const existingBilling = await queryPostgresSingle(
         'SELECT * FROM consultation_billing WHERE consultation_id = $1',
         [consultationId]
@@ -277,6 +284,7 @@ export class BillingService {
         status: 'no_charge',
       };
 
+      markConsultationEnded(consultationId);
       const io = getSocketServer();
       if (io) {
         const payload = {
@@ -288,10 +296,20 @@ export class BillingService {
           grossAmount: 0.0,
           currency: 'INR',
         };
-        io.to(`consultation_${consultationId}`)
+        const endRoomTargets = io.to(`consultation_${consultationId}`)
           .to(`user_${consultation.user_id}`)
-          .to(`user_${consultation.astrologer_id}`)
-          .emit('consultation_ended', payload);
+          .to(`user_${consultation.astrologer_id}`);
+        endRoomTargets.emit('consultation_ended', payload);
+        if (consultation.type === 'call' || consultation.type === 'video') {
+          const callEndPayload = {
+            consultationId,
+            endedBy: callerUserId,
+            durationSeconds: 0,
+            timestamp: new Date().toISOString(),
+          };
+          endRoomTargets.emit('call_end', callEndPayload);
+          endRoomTargets.emit('call_ended', callEndPayload);
+        }
 
         io.emit('astrologer_status_changed', {
           astrologerId: consultation.astrologer_id,
@@ -344,6 +362,7 @@ export class BillingService {
     );
 
     // Broadcast socket event for real-time app update
+    markConsultationEnded(consultationId);
     const io = getSocketServer();
     if (io) {
       const payload = {
@@ -356,10 +375,20 @@ export class BillingService {
         grossAmount: result.grossAmount,
         currency: result.currency,
       };
-      io.to(`consultation_${consultationId}`)
+      const endRoomTargets = io.to(`consultation_${consultationId}`)
         .to(`user_${consultation.user_id}`)
-        .to(`user_${consultation.astrologer_id}`)
-        .emit('consultation_ended', payload);
+        .to(`user_${consultation.astrologer_id}`);
+      endRoomTargets.emit('consultation_ended', payload);
+      if (consultation.type === 'call' || consultation.type === 'video') {
+        const callEndPayload = {
+          consultationId,
+          endedBy: callerUserId,
+          durationSeconds: result.billedDurationSeconds,
+          timestamp: new Date().toISOString(),
+        };
+        endRoomTargets.emit('call_end', callEndPayload);
+        endRoomTargets.emit('call_ended', callEndPayload);
+      }
 
       io.emit('astrologer_status_changed', {
         astrologerId: consultation.astrologer_id,

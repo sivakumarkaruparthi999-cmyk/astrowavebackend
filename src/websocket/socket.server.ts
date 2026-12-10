@@ -36,6 +36,17 @@ export const processedLeaveEvents = new Set<string>();
 // Short-lived in-memory cache of consultation participants to avoid DB round-trips on every ICE candidate
 const consultationParticipantCache = new Map<string, { user_id: string; astrologer_id: string; cachedAt: number }>();
 const PARTICIPANT_CACHE_TTL_MS = 5 * 60 * 1000;
+const endedConsultations = new Set<string>();
+const TERMINAL_CONSULTATION_STATES = new Set(['ENDED', 'CANCELLED', 'EXPIRED', 'REFUNDED']);
+
+export function markConsultationEnded(consultationId: string): void {
+  if (!consultationId) return;
+  if (endedConsultations.size > 5000) {
+    endedConsultations.clear();
+  }
+  endedConsultations.add(consultationId);
+  consultationParticipantCache.delete(consultationId);
+}
 
 export function initSocketServer(io: SocketIOServer) {
   ioInstance = io;
@@ -353,12 +364,19 @@ export function initSocketServer(io: SocketIOServer) {
           return;
         }
 
+        const terminalStates = ['ENDED', 'CANCELLED', 'EXPIRED', 'REFUNDED'];
+        if (terminalStates.includes(consultation.state)) {
+          markConsultationEnded(consultationId);
+          socket.emit('call_ended', { consultationId, reason: 'already_ended', timestamp: new Date().toISOString() });
+          socket.emit('consultation_ended', { consultationId, status: consultation.state });
+          return;
+        }
+
         const room = `consultation_${consultationId}`;
         socket.join(room);
         console.log(`[Socket.IO] Socket ${socket.id} (user ${userId}) joined room ${room}`);
 
         // Reset leave guard in case of legitimate rejoin while consultation is not ended
-        const terminalStates = ['ENDED', 'CANCELLED', 'EXPIRED', 'REFUNDED'];
         if (!terminalStates.includes(consultation.state)) {
           processedLeaveEvents.delete(`${consultationId}:${userId}`);
           const leaveEventId = `sys_leave_${consultationId}_${userId}`;
@@ -789,26 +807,43 @@ export function initSocketServer(io: SocketIOServer) {
     // WebRTC / Voice & Video Call Signaling Infrastructure
     // =============================================================
 
-    async function validateCallParticipant(consId: string, uId?: string) {
+    async function validateCallParticipant(
+      consId: string,
+      uId?: string,
+      options: { requireActive?: boolean } = {}
+    ) {
       if (!consId) return null;
       const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       if (!uuidRegex.test(consId)) return null;
+
+      if (endedConsultations.has(consId)) {
+        return null;
+      }
+
       try {
         const activeRole = socket.userRole || userRole;
         const isAdmin = activeRole === 'admin' || activeRole === 'super_admin';
-        const cached = consultationParticipantCache.get(consId);
-        if (cached && Date.now() - cached.cachedAt < PARTICIPANT_CACHE_TTL_MS) {
-          if (cached.user_id === uId || cached.astrologer_id === uId || isAdmin) {
-            return cached;
+        if (!options.requireActive) {
+          const cached = consultationParticipantCache.get(consId);
+          if (cached && Date.now() - cached.cachedAt < PARTICIPANT_CACHE_TTL_MS) {
+            if (cached.user_id === uId || cached.astrologer_id === uId || isAdmin) {
+              return cached;
+            }
+            return null;
           }
-          return null;
         }
 
         const cons = await queryPostgresSingle(
-          'SELECT id, user_id, astrologer_id FROM consultations WHERE id = $1',
+          'SELECT id, user_id, astrologer_id, state FROM consultations WHERE id = $1',
           [consId]
         );
         if (!cons) return null;
+
+        if (TERMINAL_CONSULTATION_STATES.has(cons.state)) {
+          markConsultationEnded(consId);
+          return null;
+        }
+
         consultationParticipantCache.set(consId, {
           user_id: cons.user_id,
           astrologer_id: cons.astrologer_id,
@@ -825,6 +860,13 @@ export function initSocketServer(io: SocketIOServer) {
       }
     }
 
+    const notifySenderIfEnded = (consId?: string) => {
+      if (consId && endedConsultations.has(consId)) {
+        socket.emit('call_ended', { consultationId: consId, reason: 'already_ended', timestamp: new Date().toISOString() });
+        socket.emit('consultation_ended', { consultationId: consId, status: 'ENDED' });
+      }
+    };
+
     // 1. Call Invite (Initiate call)
     socket.on('call_invite', async (data, callback) => {
       const { consultationId, type = 'voice', sessionId, callerName } = data || {};
@@ -832,9 +874,10 @@ export function initSocketServer(io: SocketIOServer) {
         if (callback) callback({ success: false, error: 'Unauthorized: Authentication required to initiate calls' });
         return;
       }
-      const consultation = await validateCallParticipant(consultationId, userId);
+      const consultation = await validateCallParticipant(consultationId, userId, { requireActive: true });
       if (!consultation) {
-        if (callback) callback({ success: false, error: 'Unauthorized or invalid consultation' });
+        notifySenderIfEnded(consultationId);
+        if (callback) callback({ success: false, error: 'Unauthorized or consultation already ended' });
         return;
       }
 
@@ -881,8 +924,11 @@ export function initSocketServer(io: SocketIOServer) {
     socket.on('call_accept', async (data) => {
       const { consultationId, sessionId } = data || {};
       const activeUserId = socket.userId || userId;
-      const consultation = await validateCallParticipant(consultationId, activeUserId);
-      if (!consultation) return;
+      const consultation = await validateCallParticipant(consultationId, activeUserId, { requireActive: true });
+      if (!consultation) {
+        notifySenderIfEnded(consultationId);
+        return;
+      }
 
       await CallsService.logCallSession({
         consultationId,
@@ -906,8 +952,11 @@ export function initSocketServer(io: SocketIOServer) {
     socket.on('call_ready', async (data) => {
       const { consultationId, sessionId } = data || {};
       const activeUserId = socket.userId || userId;
-      const consultation = await validateCallParticipant(consultationId, activeUserId);
-      if (!consultation) return;
+      const consultation = await validateCallParticipant(consultationId, activeUserId, { requireActive: true });
+      if (!consultation) {
+        notifySenderIfEnded(consultationId);
+        return;
+      }
 
       const recipientId = consultation.user_id === activeUserId ? consultation.astrologer_id : consultation.user_id;
       const readyPayload = { consultationId, sessionId, readyBy: activeUserId, timestamp: new Date().toISOString() };
@@ -961,8 +1010,11 @@ export function initSocketServer(io: SocketIOServer) {
     const handleOfferRelay = async (data: any) => {
       const { consultationId, sessionId, sdp, offer } = data || {};
       const activeUserId = socket.userId || userId;
-      const consultation = await validateCallParticipant(consultationId, activeUserId);
-      if (!consultation) return;
+      const consultation = await validateCallParticipant(consultationId, activeUserId, { requireActive: true });
+      if (!consultation) {
+        notifySenderIfEnded(consultationId);
+        return;
+      }
 
       const payload = {
         consultationId,
@@ -1029,8 +1081,11 @@ export function initSocketServer(io: SocketIOServer) {
     socket.on('call_connected', async (data) => {
       const { consultationId, sessionId } = data || {};
       const activeUserId = socket.userId || userId;
-      const consultation = await validateCallParticipant(consultationId, activeUserId);
-      if (!consultation) return;
+      const consultation = await validateCallParticipant(consultationId, activeUserId, { requireActive: true });
+      if (!consultation) {
+        notifySenderIfEnded(consultationId);
+        return;
+      }
 
       const activated = await queryPostgresSingle(
         `UPDATE consultations
@@ -1071,8 +1126,18 @@ export function initSocketServer(io: SocketIOServer) {
     const handleCallEnd = async (data: any) => {
       const { consultationId, sessionId, durationSeconds } = data || {};
       const activeUserId = socket.userId || userId;
+
+      if (consultationId && endedConsultations.has(consultationId)) {
+        socket.emit('call_end', { consultationId, sessionId, timestamp: new Date().toISOString() });
+        socket.emit('call_ended', { consultationId, sessionId, timestamp: new Date().toISOString() });
+        socket.emit('consultation_ended', { consultationId, status: 'ENDED' });
+        return;
+      }
+
       const consultation = await validateCallParticipant(consultationId, activeUserId);
       if (!consultation) return;
+
+      markConsultationEnded(consultationId);
 
       const immediateEndPayload = {
         consultationId,
