@@ -50,6 +50,14 @@ export class ConsultationsController {
         return;
       }
 
+      if ((type === 'call' || type === 'video') && astrologer.is_online === false && !astrologer.is_busy) {
+        res.status(400).json({
+          success: false,
+          error: 'Astrologer is currently offline and cannot receive calls right now.',
+        });
+        return;
+      }
+
       const chatRate = Number(astrologer.per_minute_rate);
       const callRate = Number(astrologer.call_per_minute_rate || astrologer.per_minute_rate);
       const hourlyRate = Number(astrologer.hourly_rate);

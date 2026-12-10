@@ -294,6 +294,10 @@ export class AstrologersController {
 
       const callRateVal = callPerMinuteRate !== undefined ? Number(callPerMinuteRate) : (call_per_minute_rate !== undefined ? Number(call_per_minute_rate) : null);
 
+      if (parsedOnline === false) {
+        parsedBusy = false;
+      }
+
       await queryPostgres(
         `INSERT INTO astrologer_profiles (
            id, display_name, is_verified, verification_status, per_minute_rate, call_per_minute_rate, updated_at
@@ -312,6 +316,10 @@ export class AstrologersController {
          ON CONFLICT (id) DO NOTHING`,
         [astrologerId]
       );
+
+      if (parsedOnline === false) {
+        parsedBusy = false;
+      }
 
       await queryPostgres(
         `UPDATE astrologer_profiles
@@ -355,6 +363,7 @@ export class AstrologersController {
           astrologerId,
           ...(parsedOnline !== null ? { isOnline: parsedOnline } : {}),
           ...(parsedBusy !== null ? { isBusy: parsedBusy } : {}),
+          ...(parsedOnline === false ? { activeConsultationType: null } : {}),
           ...(parsedChatEnabled !== null ? { isChatEnabled: parsedChatEnabled } : {}),
           ...(parsedCallEnabled !== null ? { isCallEnabled: parsedCallEnabled } : {}),
         });
