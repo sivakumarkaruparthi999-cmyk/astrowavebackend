@@ -50,7 +50,7 @@ export class BillingService {
         for (const cons of activeConsultations) {
           try {
             const tickResult = await queryPostgresSingle(
-              'SELECT * FROM bill_consultation_minute_tick_atomic($1, 0.00)',
+              'SELECT * FROM bill_consultation_minute_tick_atomic($1, 75.00)',
               [cons.id]
             );
 
@@ -322,9 +322,9 @@ export class BillingService {
       return zeroBillingResult;
     }
 
-    // Execute atomic PostgreSQL reconciled billing procedure
+    // Execute atomic PostgreSQL reconciled billing procedure (75% admin commission, 25% astrologer share)
     const billingRes = await queryPostgresSingle(
-      'SELECT settle_consultation_billing_atomic($1, $2, 20.00, $3) AS id',
+      'SELECT settle_consultation_billing_atomic($1, $2, 75.00, $3) AS id',
       [consultationId, reconciledSeconds, idempotencyKey || null]
     );
 
