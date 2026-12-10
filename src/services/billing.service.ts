@@ -292,8 +292,10 @@ export class BillingService {
           _id: `sys_ended_${consultationId}`,
           consultationId,
           status: 'ENDED',
+          billedDurationSeconds: 0,
           billedMinutes: 0,
           grossAmount: 0.0,
+          astrologerEarnings: 0.0,
           currency: 'INR',
         };
         const endRoomTargets = io.to(`consultation_${consultationId}`)
@@ -373,6 +375,7 @@ export class BillingService {
         billedDurationSeconds: result.billedDurationSeconds,
         billedMinutes: result.billedMinutes,
         grossAmount: result.grossAmount,
+        astrologerEarnings: result.astrologerEarnings,
         currency: result.currency,
       };
       const endRoomTargets = io.to(`consultation_${consultationId}`)
