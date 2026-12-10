@@ -332,8 +332,8 @@ export class ConsultationsController {
         return;
       }
 
-      const rawDuration = req.body.durationSeconds !== undefined 
-        ? req.body.durationSeconds 
+      const rawDuration = req.body.durationSeconds !== undefined
+        ? req.body.durationSeconds
         : req.body.actual_duration_seconds;
 
       const durationSeconds = rawDuration !== undefined ? Number(rawDuration) : undefined;
