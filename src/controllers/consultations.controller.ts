@@ -5,12 +5,195 @@ import { getSocketServer } from '../websocket/socket.server.js';
 import { BillingService } from '../services/billing.service.js';
 import { CallsService } from '../services/calls.service.js';
 import { StorageService } from '../services/storage.service.js';
+import { ChatMessage } from '../models/mongo/ChatMessage.js';
+import { inMemoryChatStore } from './chat.controller.js';
+import mongoose from 'mongoose';
+import crypto from 'crypto';
+
+function formatBirthDateVerbose(dobValue?: string | Date | null): string | null {
+  if (!dobValue) return null;
+  const iso = dobValue instanceof Date ? dobValue.toISOString().split('T')[0] : String(dobValue).trim().split('T')[0];
+  const parsed = new Date(`${iso}T00:00:00Z`);
+  if (isNaN(parsed.getTime())) return iso || null;
+  const day = parsed.getUTCDate();
+  const month = parsed.toLocaleString('en-US', { month: 'long', timeZone: 'UTC' });
+  const year = parsed.getUTCFullYear();
+  return `${day} ${month}, ${year}`;
+}
+
+function formatBirthTime12h(tobValue?: string | null): string | null {
+  if (!tobValue) return null;
+  const clean = String(tobValue).trim();
+  const match = clean.match(/^(\d{1,2}):(\d{2})/);
+  if (!match) return clean;
+  let hours = Number(match[1]);
+  const minutes = match[2];
+  const ampm = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12 || 12;
+  return `${String(hours).padStart(2, '0')}:${minutes} ${ampm}`;
+}
+
+function formatGenderLabel(genderValue?: string | null): string | null {
+  if (!genderValue) return null;
+  const normalized = String(genderValue).trim().toLowerCase();
+  if (!normalized || normalized === 'prefer_not_to_say') return null;
+  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+}
+
+async function seedInitialChatIntroMessages(params: {
+  consultationId: string;
+  userId: string;
+  astrologerId: string;
+  astrologerName: string;
+  customerName: string;
+  gender?: string | null;
+  dateOfBirth?: string | Date | null;
+  timeOfBirth?: string | null;
+  placeOfBirth?: string | null;
+}): Promise<void> {
+  const {
+    consultationId,
+    userId,
+    astrologerId,
+    astrologerName,
+    customerName,
+    gender,
+    dateOfBirth,
+    timeOfBirth,
+    placeOfBirth,
+  } = params;
+
+  try {
+    const existingPg = await queryPostgresSingle(
+      'SELECT COUNT(*)::int AS count FROM chat_messages WHERE consultation_id = $1',
+      [consultationId]
+    );
+    if (Number(existingPg?.count || 0) > 0) return;
+
+    const existingMem = inMemoryChatStore.get(consultationId);
+    if (existingMem && existingMem.length > 0) return;
+
+    const detailLines: string[] = [`Name - ${customerName || 'Seeker'}`];
+    const formattedGender = formatGenderLabel(gender);
+    if (formattedGender) detailLines.push(`Gender - ${formattedGender}`);
+    const formattedDob = formatBirthDateVerbose(dateOfBirth);
+    if (formattedDob) detailLines.push(`DOB - ${formattedDob}`);
+    const formattedTob = formatBirthTime12h(timeOfBirth);
+    if (formattedTob) detailLines.push(`TOB - ${formattedTob}`);
+    if (placeOfBirth && String(placeOfBirth).trim()) {
+      detailLines.push(`POB - ${String(placeOfBirth).trim()}`);
+    }
+
+    const introContent = `Hi ${astrologerName || 'Astrologer'},\nBelow are my details:\n\n${detailLines.join('\n')}`;
+    const welcomeContent =
+      'Welcome to AstroWave! Please share your question. It usually takes around 2 minutes for the astrologer to read your horoscope, so we request your patience. 🙏';
+
+    const t1 = new Date();
+    const t2 = new Date(t1.getTime() + 50);
+    const introId = crypto.randomUUID();
+    const welcomeId = crypto.randomUUID();
+
+    const introMsg = {
+      id: introId,
+      _id: introId,
+      consultationId,
+      consultation_id: consultationId,
+      conversationId: consultationId,
+      senderId: userId,
+      sender_id: userId,
+      recipientId: astrologerId,
+      senderRole: 'customer',
+      sender: 'customer',
+      messageType: 'text',
+      content: introContent,
+      text: introContent,
+      status: 'sent',
+      createdAt: t1.toISOString(),
+      created_at: t1.toISOString(),
+      timestamp: t1.toISOString(),
+    };
+
+    const welcomeMsg = {
+      id: welcomeId,
+      _id: welcomeId,
+      consultationId,
+      consultation_id: consultationId,
+      conversationId: consultationId,
+      senderId: userId,
+      sender_id: userId,
+      recipientId: astrologerId,
+      senderRole: 'system',
+      sender: 'system',
+      messageType: 'system',
+      type: 'system',
+      content: welcomeContent,
+      text: welcomeContent,
+      status: 'sent',
+      createdAt: t2.toISOString(),
+      created_at: t2.toISOString(),
+      timestamp: t2.toISOString(),
+    };
+
+    await queryPostgres(
+      `INSERT INTO chat_messages (id, consultation_id, sender_id, recipient_id, sender_role, message_type, content, status, created_at)
+       VALUES ($1::uuid, $2, $3, $4, 'customer', 'text', $5, 'sent', $6),
+              ($7::uuid, $2, $3, $4, 'system', 'system', $8, 'sent', $9)
+       ON CONFLICT (id) DO NOTHING`,
+      [introId, consultationId, userId, astrologerId, introContent, t1, welcomeId, welcomeContent, t2]
+    );
+
+    if (mongoose.connection && mongoose.connection.readyState === 1) {
+      await ChatMessage.insertMany([
+        {
+          _id: introId,
+          conversationId: consultationId,
+          consultationId,
+          senderId: userId,
+          senderRole: 'customer',
+          recipientId: astrologerId,
+          messageType: 'text',
+          content: introContent,
+          status: 'sent',
+          createdAt: t1,
+        },
+        {
+          _id: welcomeId,
+          conversationId: consultationId,
+          consultationId,
+          senderId: userId,
+          senderRole: 'system',
+          recipientId: astrologerId,
+          messageType: 'system',
+          content: welcomeContent,
+          status: 'sent',
+          createdAt: t2,
+        },
+      ]).catch(() => {});
+    }
+
+    inMemoryChatStore.set(consultationId, [introMsg, welcomeMsg]);
+
+    const io = getSocketServer();
+    if (io) {
+      io.to(`consultation_${consultationId}`).emit('chat_message', introMsg);
+      io.to(`consultation_${consultationId}`).emit('chat_message', welcomeMsg);
+      io.to(`user_${astrologerId}`).emit('incoming_chat', introMsg);
+    }
+  } catch (seedErr) {
+    console.warn('[Consultations.create] Initial chat intro message seed warning:', seedErr);
+  }
+}
 
 export class ConsultationsController {
   static async create(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const userId = req.user?.userId;
       const { astrologerId, type = 'chat' } = req.body;
+
+      if (!userId) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
 
       if (!astrologerId) {
         res.status(400).json({ success: false, error: 'Astrologer ID is required' });
@@ -25,7 +208,7 @@ export class ConsultationsController {
 
       // Check astrologer rate & availability
       const astrologer = await queryPostgresSingle(
-        'SELECT id, per_minute_rate, call_per_minute_rate, hourly_rate, is_online, is_busy, is_chat_enabled, is_call_enabled FROM astrologer_profiles WHERE id = $1',
+        'SELECT id, display_name, per_minute_rate, call_per_minute_rate, hourly_rate, is_online, is_busy, is_chat_enabled, is_call_enabled FROM astrologer_profiles WHERE id = $1',
         [astrologerId]
       );
 
@@ -87,7 +270,7 @@ export class ConsultationsController {
 
       if (existing) {
         const existingDetails = await queryPostgresSingle(
-          `SELECT p.full_name, p.avatar_url,
+          `SELECT p.full_name, p.avatar_url, p.gender,
                   COALESCE(p.date_of_birth, ukp.birth_date) AS date_of_birth,
                   COALESCE(p.time_of_birth, ukp.birth_time) AS time_of_birth,
                   COALESCE(p.place_of_birth, ukp.birth_place) AS place_of_birth
@@ -106,6 +289,20 @@ export class ConsultationsController {
         const formattedDob = existingDetails?.date_of_birth
           ? new Date(existingDetails.date_of_birth).toISOString().split('T')[0]
           : null;
+
+        if ((existing.type || type) === 'chat') {
+          await seedInitialChatIntroMessages({
+            consultationId: existing.id,
+            userId,
+            astrologerId,
+            astrologerName: astrologer.display_name || 'Astrologer',
+            customerName: existingDetails?.full_name || 'Seeker',
+            gender: existingDetails?.gender,
+            dateOfBirth: existingDetails?.date_of_birth,
+            timeOfBirth: existingDetails?.time_of_birth,
+            placeOfBirth: existingDetails?.place_of_birth,
+          });
+        }
 
         if (existing.state === 'REQUESTED') {
           const io = getSocketServer();
@@ -163,7 +360,7 @@ export class ConsultationsController {
 
       // Customer profile for rich notification & astrologer birth-details preview
       const userProfile = await queryPostgresSingle(
-        `SELECT p.full_name, p.avatar_url,
+        `SELECT p.full_name, p.avatar_url, p.gender,
                 COALESCE(p.date_of_birth, ukp.birth_date) AS date_of_birth,
                 COALESCE(p.time_of_birth, ukp.birth_time) AS time_of_birth,
                 COALESCE(p.place_of_birth, ukp.birth_place) AS place_of_birth
@@ -183,6 +380,20 @@ export class ConsultationsController {
       const customerDob = userProfile?.date_of_birth
         ? new Date(userProfile.date_of_birth).toISOString().split('T')[0]
         : null;
+
+      if (type === 'chat') {
+        await seedInitialChatIntroMessages({
+          consultationId: consultation.id,
+          userId,
+          astrologerId,
+          astrologerName: astrologer.display_name || 'Astrologer',
+          customerName,
+          gender: userProfile?.gender,
+          dateOfBirth: userProfile?.date_of_birth,
+          timeOfBirth: userProfile?.time_of_birth,
+          placeOfBirth: userProfile?.place_of_birth,
+        });
+      }
 
       // Create notification for astrologer in database
       await queryPostgres(
