@@ -57,6 +57,7 @@ export async function runMigrations(closePool: boolean = true) {
       '028_wallet_recharge_gst.sql',
       '029_update_shop_gem_images.sql',
       '030_serve_gem_images_from_backend.sql',
+      '031_strict_astrologer_joined_billing.sql',
     ];
 
     let appliedCount = 0;

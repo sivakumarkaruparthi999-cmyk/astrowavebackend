@@ -211,9 +211,7 @@ export class ConsultationsController {
 
       const consultation = await queryPostgresSingle(
         `UPDATE consultations
-         SET state = 'ACTIVE',
-             astrologer_joined_at = COALESCE(astrologer_joined_at, NOW()),
-             start_time = COALESCE(start_time, NOW()),
+         SET state = 'ACCEPTED',
              updated_at = NOW()
          WHERE id = $1 AND astrologer_id = $2 AND state IN ('REQUESTED', 'ACCEPTED')
          RETURNING *`,
@@ -236,15 +234,19 @@ export class ConsultationsController {
 
       const io = getSocketServer();
       if (io) {
-        const activePayload = {
+        const acceptPayload = {
           consultationId: consultation.id,
-          status: 'ACTIVE',
-          startTime: consultation.start_time,
+          status: 'ACCEPTED',
+          astrologerJoined: Boolean(consultation.astrologer_joined_at),
+          startTime: consultation.start_time || null,
           ratePerMinute: Number(consultation.rate_per_minute),
         };
-        io.to(`consultation_${consultation.id}`).emit('consultation_started', activePayload);
-        io.to(`user_${consultation.user_id}`).emit('consultation_started', activePayload);
-        io.to(`user_${astrologerId}`).emit('consultation_started', activePayload);
+        io.to(`consultation_${consultation.id}`).emit('consultation_accepted', acceptPayload);
+        io.to(`consultation_${consultation.id}`).emit('consultation_started', acceptPayload);
+        io.to(`user_${consultation.user_id}`).emit('consultation_accepted', acceptPayload);
+        io.to(`user_${consultation.user_id}`).emit('consultation_started', acceptPayload);
+        io.to(`user_${astrologerId}`).emit('consultation_accepted', acceptPayload);
+        io.to(`user_${astrologerId}`).emit('consultation_started', acceptPayload);
 
         io.emit('astrologer_status_changed', {
           astrologerId,

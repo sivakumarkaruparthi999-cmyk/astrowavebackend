@@ -333,7 +333,7 @@ export function initSocketServer(io: SocketIOServer) {
 
       try {
         const consultation = await queryPostgresSingle(
-          'SELECT user_id, astrologer_id, state, astrologer_joined_at, start_time FROM consultations WHERE id = $1',
+          'SELECT user_id, astrologer_id, type, state, astrologer_joined_at, start_time FROM consultations WHERE id = $1',
           [consultationId]
         );
 
@@ -407,37 +407,49 @@ export function initSocketServer(io: SocketIOServer) {
         socket.to(room).emit('user_joined_room', joinPayload);
 
         if (!isCustomer) {
-          // Astrologer has joined! Atomically mark consultation ACTIVE only if in REQUESTED or ACCEPTED state!
-          const activated = await queryPostgresSingle(
-            `UPDATE consultations
-             SET state = 'ACTIVE',
-                 astrologer_joined_at = COALESCE(astrologer_joined_at, NOW()),
-                 start_time = COALESCE(start_time, NOW()),
-                 updated_at = NOW()
-             WHERE id = $1 AND state IN ('REQUESTED', 'ACCEPTED')
-             RETURNING *`,
-            [consultationId]
-          );
+          if (consultation.type === 'chat') {
+            // For chat, astrologer entering the consultation room starts the billable session
+            const activated = await queryPostgresSingle(
+              `UPDATE consultations
+               SET state = 'ACTIVE',
+                   astrologer_joined_at = COALESCE(astrologer_joined_at, NOW()),
+                   start_time = COALESCE(start_time, NOW()),
+                   updated_at = NOW()
+               WHERE id = $1 AND state IN ('REQUESTED', 'ACCEPTED')
+               RETURNING *`,
+              [consultationId]
+            );
 
-          if (activated) {
-            console.log(`[Socket.IO] Astrologer joined consultation ${consultationId}. Marked ACTIVE, joined at: ${activated.astrologer_joined_at || timestamp}`);
+            if (activated) {
+              console.log(`[Socket.IO] Astrologer entered chat ${consultationId}. Marked ACTIVE, joined at: ${activated.astrologer_joined_at || timestamp}`);
+              await queryPostgres('UPDATE astrologer_profiles SET is_busy = true WHERE id = $1', [consultation.astrologer_id]);
 
-            const startPayload = {
-              id: consultationId,
+              const startPayload = {
+                id: consultationId,
+                consultationId,
+                status: 'ACTIVE',
+                state: 'ACTIVE',
+                astrologerId: userId,
+                customerId: consultation.user_id,
+                startTime: activated.start_time || timestamp,
+                astrologerJoinedAt: activated.astrologer_joined_at || timestamp,
+                astrologerJoined: true,
+              };
+
+              io.to(room).emit('astrologer_joined', startPayload);
+              io.to(room).emit('consultation_started', startPayload);
+              io.to(`user_${consultation.user_id}`).emit('astrologer_joined', startPayload);
+              io.to(`user_${consultation.user_id}`).emit('consultation_started', startPayload);
+            }
+          } else {
+            // For voice/video calls, do NOT bill on room entry — wait until WebRTC call_connected fires
+            socket.emit('consultation_status', {
               consultationId,
-              status: 'ACTIVE',
-              state: 'ACTIVE',
-              astrologerId: userId,
-              customerId: consultation.user_id,
-              startTime: activated.start_time || timestamp,
-              astrologerJoinedAt: activated.astrologer_joined_at || timestamp,
-              astrologerJoined: true,
-            };
-
-            io.to(room).emit('astrologer_joined', startPayload);
-            io.to(room).emit('consultation_started', startPayload);
-            io.to(`user_${consultation.user_id}`).emit('astrologer_joined', startPayload);
-            io.to(`user_${consultation.user_id}`).emit('consultation_started', startPayload);
+              state: consultation.state,
+              astrologerJoined: Boolean(consultation.astrologer_joined_at),
+              astrologerJoinedAt: consultation.astrologer_joined_at,
+              startTime: consultation.start_time,
+            });
           }
         } else {
           // Customer joined: notify client of current astrologer presence status
@@ -663,15 +675,38 @@ export function initSocketServer(io: SocketIOServer) {
           }
         }
 
-        // Transition chat consultation to ACTIVE upon message exchange if not already ACTIVE
-        if (consultation.state !== 'ACTIVE') {
-          await queryPostgres(
+        // Transition chat consultation to ACTIVE only when the ASTROLOGER participates (never on customer waiting messages)
+        if (consultation.state !== 'ACTIVE' && senderId === consultation.astrologer_id) {
+          const activated = await queryPostgresSingle(
             `UPDATE consultations
-             SET state = 'ACTIVE', start_time = COALESCE(start_time, NOW()), updated_at = NOW()
-             WHERE id = $1 AND state IN ('REQUESTED', 'ACCEPTED')`,
+             SET state = 'ACTIVE',
+                 astrologer_joined_at = COALESCE(astrologer_joined_at, NOW()),
+                 start_time = COALESCE(start_time, NOW()),
+                 updated_at = NOW()
+             WHERE id = $1 AND state IN ('REQUESTED', 'ACCEPTED')
+             RETURNING *`,
             [consultationId]
           );
           await queryPostgres('UPDATE astrologer_profiles SET is_busy = true WHERE id = $1', [consultation.astrologer_id]);
+
+          if (activated) {
+            const joinTs = activated.astrologer_joined_at || new Date().toISOString();
+            const startPayload = {
+              id: consultationId,
+              consultationId,
+              status: 'ACTIVE',
+              state: 'ACTIVE',
+              astrologerId: consultation.astrologer_id,
+              customerId: consultation.user_id,
+              startTime: activated.start_time || joinTs,
+              astrologerJoinedAt: joinTs,
+              astrologerJoined: true,
+            };
+            io.to(`consultation_${consultationId}`).emit('astrologer_joined', startPayload);
+            io.to(`consultation_${consultationId}`).emit('consultation_started', startPayload);
+            io.to(`user_${consultation.user_id}`).emit('astrologer_joined', startPayload);
+            io.to(`user_${consultation.user_id}`).emit('consultation_started', startPayload);
+          }
         }
 
         // Authoritative permanent storage in PostgreSQL chat_messages
@@ -990,17 +1025,21 @@ export function initSocketServer(io: SocketIOServer) {
     socket.on('webrtc_ice_candidate', handleIceRelay);
     socket.on('ice_candidate', handleIceRelay);
 
-    // 7. WebRTC Call Connected Notification
+    // 7. WebRTC Call Connected Notification (starts billable timer only when audio/video connects)
     socket.on('call_connected', async (data) => {
       const { consultationId, sessionId } = data || {};
-      const consultation = await validateCallParticipant(consultationId, userId);
+      const activeUserId = socket.userId || userId;
+      const consultation = await validateCallParticipant(consultationId, activeUserId);
       if (!consultation) return;
 
-      // Transition voice/video call consultation to ACTIVE upon call_connected
-      await queryPostgres(
+      const activated = await queryPostgresSingle(
         `UPDATE consultations
-         SET state = 'ACTIVE', start_time = COALESCE(start_time, NOW()), updated_at = NOW()
-         WHERE id = $1 AND state IN ('REQUESTED', 'ACCEPTED')`,
+         SET state = 'ACTIVE',
+             astrologer_joined_at = COALESCE(astrologer_joined_at, NOW()),
+             start_time = COALESCE(start_time, NOW()),
+             updated_at = NOW()
+         WHERE id = $1 AND state IN ('REQUESTED', 'ACCEPTED')
+         RETURNING *`,
         [consultationId]
       );
       await queryPostgres('UPDATE astrologer_profiles SET is_busy = true WHERE id = $1', [consultation.astrologer_id]);
@@ -1014,11 +1053,18 @@ export function initSocketServer(io: SocketIOServer) {
         event: 'webrtc_connected',
       });
 
-      io.to(`consultation_${consultationId}`).emit('call_connected', {
+      const connectedAt = activated?.astrologer_joined_at || new Date().toISOString();
+      const connectedPayload = {
         consultationId,
         sessionId,
-        connectedAt: new Date().toISOString(),
-      });
+        connectedAt,
+        astrologerJoined: true,
+        astrologerJoinedAt: connectedAt,
+      };
+      io.to(`consultation_${consultationId}`).emit('call_connected', connectedPayload);
+      io.to(`consultation_${consultationId}`).emit('astrologer_joined', connectedPayload);
+      io.to(`user_${consultation.user_id}`).emit('call_connected', connectedPayload);
+      io.to(`user_${consultation.astrologer_id}`).emit('call_connected', connectedPayload);
     });
 
     // 8. Call End & Authoritative Finalization

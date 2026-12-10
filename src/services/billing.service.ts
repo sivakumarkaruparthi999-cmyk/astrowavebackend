@@ -218,14 +218,14 @@ export class BillingService {
       // MongoDB lookup error shouldn't block billing
     }
 
-    // 2. Check PostgreSQL effective start time (when astrologer joined or session started)
-    const effectiveJoinedAt = consultation.astrologer_joined_at || consultation.start_time;
+    // 2. Check PostgreSQL astrologer_joined_at strictly (do not bill before astrologer enters/connects)
+    const effectiveJoinedAt = consultation.astrologer_joined_at;
     if (effectiveJoinedAt) {
       isConnectedCall = true;
       const wallClockSeconds = Math.max(0, Math.floor((Date.now() - new Date(effectiveJoinedAt).getTime()) / 1000));
       reconciledSeconds = Math.max(reconciledSeconds, wallClockSeconds);
     } else {
-      // Astrologer NEVER joined the consultation: amount should NOT be deducted
+      // Astrologer NEVER entered/connected the consultation: amount must NOT be deducted
       isConnectedCall = false;
       reconciledSeconds = 0;
     }
