@@ -8,7 +8,13 @@ import { queryPostgres, queryPostgresSingle } from '../config/db.js';
 dotenv.config();
 
 const UPLOAD_DIR = process.env.STORAGE_PATH || process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
-const BASE_URL = process.env.BASE_URL || `http://localhost:${process.env.PORT || 5001}`;
+const BASE_URL =
+  process.env.BASE_URL ||
+  process.env.BACKEND_PUBLIC_URL ||
+  (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : null) ||
+  (process.env.NODE_ENV === 'production'
+    ? 'https://astrowavebackend-production.up.railway.app'
+    : `http://localhost:${process.env.PORT || 5001}`);
 
 // Ensure base upload directory exists
 if (!fs.existsSync(UPLOAD_DIR)) {

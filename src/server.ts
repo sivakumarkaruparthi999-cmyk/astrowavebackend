@@ -57,6 +57,7 @@ async function bootstrap() {
       credentials: true,
     },
     transports: ['websocket', 'polling'],
+    maxHttpBufferSize: 15 * 1024 * 1024, // 15MB permits high-res palm & chart photos
     pingInterval: 25000,
     pingTimeout: 20000,
   });

@@ -229,6 +229,7 @@ export class ChatController {
       const incomingId = id || _id;
       const recentDuplicate = existingList.find((m: any) => {
         if (incomingId && (m.id === incomingId || m._id === incomingId)) return true;
+        if (mediaUrl || m.mediaUrl) return false;
         if (m.senderId === userId && (m.content === effectiveContent || m.text === effectiveContent)) {
           const diff = Math.abs(Date.now() - new Date(m.createdAt || m.created_at || Date.now()).getTime());
           if (diff < 3000) return true;
@@ -242,7 +243,7 @@ export class ChatController {
         return;
       }
 
-      // Persist photos/attachments to backend filesystem
+      // Persist base64 photo/attachment to backend filesystem & PostgreSQL uploaded_files
       let persistentMediaUrl = mediaUrl;
       if (typeof mediaUrl === 'string' && mediaUrl.startsWith('data:')) {
         try {
@@ -326,9 +327,9 @@ export class ChatController {
             userId,
             targetRecipientId,
             effectiveSenderRole,
-            messageType,
+            persistentMediaUrl ? 'image' : messageType,
             effectiveContent,
-            mediaUrl || null,
+            persistentMediaUrl || null,
             'sent',
             JSON.stringify(metadata || {}),
             saved.createdAt || new Date(),

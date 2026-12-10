@@ -588,6 +588,7 @@ export function initSocketServer(io: SocketIOServer) {
         const incomingId = parsed.id || parsed._id;
         const recentDuplicate = existingList.find((m: any) => {
           if (incomingId && (m.id === incomingId || m._id === incomingId)) return true;
+          if (mediaUrl || m.mediaUrl) return false;
           if (m.senderId === senderId && (m.content === content || m.text === content)) {
             const diff = Math.abs(Date.now() - new Date(m.createdAt || m.created_at || Date.now()).getTime());
             if (diff < 3000) return true;
@@ -742,9 +743,9 @@ export function initSocketServer(io: SocketIOServer) {
               senderId,
               effectiveRecipientId,
               effectiveSenderRole,
-              messageType,
-              content,
-              mediaUrl || null,
+              persistentMediaUrl ? 'image' : messageType,
+              effectiveContent,
+              persistentMediaUrl || null,
               'sent',
               JSON.stringify(metadata || {}),
               new Date(savedMessage.createdAt || Date.now()),
