@@ -15,6 +15,10 @@ import {
   recordWalletRechargeInvoice,
   WALLET_RECHARGE_GST_PERCENT,
 } from '../utils/gst.js';
+import {
+  autoRefundIfCapturedAtGateway,
+  ensureGatewayPaymentCapturedIfAuthorized,
+} from '../utils/razorpay-reconcile.js';
 
 /**
  * Parse a Razorpay SDK error object into a readable string.
@@ -214,6 +218,7 @@ export class PaymentsService {
         amount: amountInPaise,
         currency: upperCurrency,
         receipt: internalReceipt,
+        payment_capture: false,
         notes: {
           userId,
           purpose,
@@ -369,18 +374,24 @@ export class PaymentsService {
     }
 
     if (!isSignatureValid) {
-      // Record failed attempt
-      await queryPostgres(
-        `UPDATE payment_attempts
-         SET status = 'failed', error_code = 'INVALID_SIGNATURE', error_description = 'HMAC SHA256 verification failed', updated_at = NOW()
-         WHERE payment_id = $1`,
-        [payment.id]
-      );
-      await queryPostgres(
-        `UPDATE payments SET gateway_status = 'signature_failed', updated_at = NOW() WHERE id = $1`,
-        [payment.id]
-      );
+      await autoRefundIfCapturedAtGateway({
+        paymentRow: payment,
+        gatewayPaymentId: finalPaymentId || null,
+        reason: 'auto_refund_invalid_signature',
+        errorCode: 'INVALID_SIGNATURE',
+        errorDescription: 'HMAC SHA256 verification failed',
+      });
       throw new Error('Invalid payment signature');
+    }
+
+    // Verify gateway state & capture authorized payments strictly after signature passes
+    if (!params.isWebhookVerified && finalPaymentId) {
+      await ensureGatewayPaymentCapturedIfAuthorized({
+        paymentRow: payment,
+        gatewayPaymentId: finalPaymentId,
+        expectedAmountPaise: Math.round(Number(payment.amount) * 100),
+        currency: payment.currency || 'INR',
+      });
     }
 
     // Transactional update of payment record with atomic state check
@@ -545,20 +556,59 @@ export class PaymentsService {
         );
 
         if (payment) {
-          // Verify amount matches
-          if (amountPaise && Math.round(Number(payment.amount) * 100) !== Number(amountPaise)) {
-            console.warn(`[Razorpay Webhook] Amount mismatch for order ${orderId}`);
-          }
-
-          if (payment.status !== 'paid') {
-            await this.verifyPayment({
-              userId: payment.user_id,
-              orderId: payment.order_id,
-              paymentId: gatewayPaymentId,
-              signature: `webhook_sig_${gatewayPaymentId}`,
-              isWebhookVerified: true,
+          if (payment.status === 'failed') {
+            // Order already failed at checkout: refund immediately instead of keeping funds
+            await autoRefundIfCapturedAtGateway({
+              paymentRow: payment,
+              gatewayPaymentId,
+              reason: 'auto_refund_captured_on_failed_order',
             });
+          } else if (payment.status !== 'paid') {
+            if (amountPaise && Math.round(Number(payment.amount) * 100) !== Number(amountPaise)) {
+              console.warn(`[Razorpay Webhook] Amount mismatch for order ${orderId}`);
+              await autoRefundIfCapturedAtGateway({
+                paymentRow: payment,
+                gatewayPaymentId,
+                reason: 'auto_refund_webhook_amount_mismatch',
+              });
+            } else {
+              await this.verifyPayment({
+                userId: payment.user_id,
+                orderId: payment.order_id,
+                paymentId: gatewayPaymentId,
+                signature: `webhook_sig_${gatewayPaymentId}`,
+                isWebhookVerified: true,
+              });
+            }
           }
+        }
+      }
+    } else if (event === 'payment.authorized') {
+      const paymentEntity = body.payload?.payment?.entity;
+      const orderId = paymentEntity?.order_id;
+      const gatewayPaymentId = paymentEntity?.id;
+      const amountPaise = Number(paymentEntity?.amount);
+
+      if (orderId && gatewayPaymentId) {
+        const payment = await queryPostgresSingle(
+          'SELECT * FROM payments WHERE order_id = $1',
+          [orderId]
+        );
+        if (payment && payment.status === 'pending' && Math.round(Number(payment.amount) * 100) === amountPaise) {
+          // Safe delayed recovery if user already completed payment on gateway
+          await ensureGatewayPaymentCapturedIfAuthorized({
+            paymentRow: payment,
+            gatewayPaymentId,
+            expectedAmountPaise: amountPaise,
+            currency: payment.currency || 'INR',
+          }).catch(() => {});
+          await this.verifyPayment({
+            userId: payment.user_id,
+            orderId: payment.order_id,
+            paymentId: gatewayPaymentId,
+            signature: `webhook_sig_${gatewayPaymentId}`,
+            isWebhookVerified: true,
+          }).catch(() => {});
         }
       }
     } else if (event === 'payment.failed') {
@@ -574,18 +624,13 @@ export class PaymentsService {
           [orderId]
         );
         if (payment && payment.status !== 'paid') {
-          await queryPostgres(
-            `UPDATE payments
-             SET status = 'failed', gateway_status = 'failed', payment_id = $1, updated_at = NOW()
-             WHERE id = $2`,
-            [gatewayPaymentId || null, payment.id]
-          );
-          await queryPostgres(
-            `UPDATE payment_attempts
-             SET status = 'failed', error_code = $1, error_description = $2, gateway_payment_id = $3, updated_at = NOW()
-             WHERE payment_id = $4`,
-            [errorCode || 'PAYMENT_FAILED', errorDescription || 'Payment failed at gateway', gatewayPaymentId || null, payment.id]
-          );
+          await autoRefundIfCapturedAtGateway({
+            paymentRow: payment,
+            gatewayPaymentId,
+            reason: errorDescription || 'Payment failed at gateway',
+            errorCode: errorCode || 'PAYMENT_FAILED',
+            errorDescription: errorDescription || 'Payment failed at gateway',
+          });
         }
       }
     } else if (event === 'refund.processed' || event === 'refund.created') {
