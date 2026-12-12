@@ -5,6 +5,7 @@ import { getSocketServer } from '../websocket/socket.server.js';
 import { BillingService } from '../services/billing.service.js';
 import { CallsService } from '../services/calls.service.js';
 import { StorageService } from '../services/storage.service.js';
+import { AstrologyEngineService } from '../services/astrology.service.js';
 import { ChatMessage } from '../models/mongo/ChatMessage.js';
 import { inMemoryChatStore } from './chat.controller.js';
 import mongoose from 'mongoose';
@@ -744,6 +745,250 @@ export class ConsultationsController {
 
       const list = await queryPostgres(sql, params);
       res.status(200).json({ success: true, data: list || [] });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async getCustomerKundli(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const callerId = req.user?.userId;
+      const callerRole = req.user?.role;
+      const { id } = req.params;
+
+      const row = await queryPostgresSingle(
+        `SELECT c.id, c.user_id, c.astrologer_id,
+                cp.full_name AS customer_name,
+                cp.gender AS profile_gender,
+                COALESCE(cp.date_of_birth, ukp.birth_date) AS raw_birth_date,
+                COALESCE(cp.time_of_birth, ukp.birth_time) AS raw_birth_time,
+                COALESCE(cp.place_of_birth, ukp.birth_place) AS raw_birth_place,
+                ukp.name AS kundli_name,
+                ukp.gender AS kundli_gender,
+                ukp.latitude AS ukp_latitude,
+                ukp.longitude AS ukp_longitude,
+                ukp.timezone AS ukp_timezone,
+                ukp.ayanamsha AS ukp_ayanamsha
+         FROM consultations c
+         LEFT JOIN profiles cp ON c.user_id = cp.id
+         LEFT JOIN LATERAL (
+           SELECT name, gender, birth_date, birth_time, birth_place, latitude, longitude, timezone, ayanamsha
+           FROM user_kundli_profiles
+           WHERE user_id = c.user_id
+           ORDER BY created_at DESC
+           LIMIT 1
+         ) ukp ON true
+         WHERE c.id = $1`,
+        [id]
+      );
+
+      if (!row) {
+        res.status(404).json({ success: false, error: 'Consultation not found' });
+        return;
+      }
+
+      const isCustomer = row.user_id === callerId;
+      const isAstrologer = row.astrologer_id === callerId;
+      const isAdmin = callerRole === 'admin' || callerRole === 'super_admin';
+      if (!isCustomer && !isAstrologer && !isAdmin) {
+        res.status(403).json({ success: false, error: 'Forbidden' });
+        return;
+      }
+
+      const customerName = row.customer_name || row.kundli_name || 'Customer';
+      const birthPlace = row.raw_birth_place ? String(row.raw_birth_place).trim() : '';
+
+      let birthDateIso = '';
+      if (row.raw_birth_date) {
+        birthDateIso =
+          row.raw_birth_date instanceof Date
+            ? row.raw_birth_date.toISOString().split('T')[0]
+            : String(row.raw_birth_date).trim().split('T')[0];
+      }
+
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(birthDateIso) || isNaN(Date.parse(birthDateIso))) {
+        res.status(200).json({
+          success: true,
+          data: {
+            customerName,
+            dateOfBirth: 'Not provided',
+            birthTime: formatBirthTime12h(row.raw_birth_time) || 'Not provided',
+            birthPlace: birthPlace || 'Not provided',
+            latitude: 20.5937,
+            longitude: 78.9629,
+            rashi: 'Birth details pending',
+            nakshatra: 'N/A',
+            lagna: 'Birth details pending',
+            sunSign: 'N/A',
+            planets: [],
+            dashas: [],
+            doshas: [],
+            hasBirthData: false,
+          },
+        });
+        return;
+      }
+
+      // Normalize birth time to 24h HH:mm (default noon if time omitted)
+      let birthTime24 = '12:00';
+      if (row.raw_birth_time) {
+        const rawTimeStr = String(row.raw_birth_time).trim();
+        const amPmMatch = rawTimeStr.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)$/i);
+        if (amPmMatch) {
+          let hh = Number(amPmMatch[1]);
+          const mm = amPmMatch[2];
+          const period = amPmMatch[3].toUpperCase();
+          if (period === 'PM' && hh < 12) hh += 12;
+          if (period === 'AM' && hh === 12) hh = 0;
+          birthTime24 = `${String(hh).padStart(2, '0')}:${mm}`;
+        } else {
+          const m24 = rawTimeStr.match(/^([01]?\d|2[0-3]):([0-5]\d)/);
+          if (m24) {
+            birthTime24 = `${String(Number(m24[1])).padStart(2, '0')}:${m24[2]}`;
+          }
+        }
+      }
+
+      // Resolve coordinates (stored coordinates first, then common Indian city lookup, else India center)
+      const CITY_COORDS: Record<string, [number, number]> = {
+        tuni: [17.357, 82.548],
+        narsipatnam: [17.667, 82.612],
+        visakhapatnam: [17.6868, 83.2185],
+        vizag: [17.6868, 83.2185],
+        kakinada: [16.9891, 82.2475],
+        rajahmundry: [17.0005, 81.804],
+        vijayawada: [16.5062, 80.648],
+        guntur: [16.3067, 80.4365],
+        tirupati: [13.6288, 79.4192],
+        hyderabad: [17.385, 78.4867],
+        warangal: [17.9689, 79.5941],
+        mumbai: [19.076, 72.8777],
+        delhi: [28.6139, 77.209],
+        bengaluru: [12.9716, 77.5946],
+        bangalore: [12.9716, 77.5946],
+        chennai: [13.0827, 80.2707],
+        kolkata: [22.5726, 88.3639],
+        pune: [18.5204, 73.8567],
+        ahmedabad: [23.0225, 72.5714],
+        jaipur: [26.9124, 75.7873],
+      };
+
+      let latitude = Number(row.ukp_latitude);
+      let longitude = Number(row.ukp_longitude);
+      if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || (latitude === 0 && longitude === 0)) {
+        const lowerPlace = birthPlace.toLowerCase();
+        const cityEntry = Object.entries(CITY_COORDS).find(([city]) => lowerPlace.includes(city));
+        latitude = cityEntry ? cityEntry[1][0] : 20.5937;
+        longitude = cityEntry ? cityEntry[1][1] : 78.9629;
+      }
+
+      const generated = AstrologyEngineService.generateKundli({
+        name: customerName,
+        gender: row.profile_gender || row.kundli_gender || undefined,
+        birthDate: birthDateIso,
+        birthTime: birthTime24,
+        birthPlace: birthPlace || 'India',
+        latitude,
+        longitude,
+        timezone: row.ukp_timezone || 'Asia/Kolkata',
+        ayanamsha: row.ukp_ayanamsha || 'LAHIRI',
+      });
+
+      const RASHI_LABEL: Record<string, string> = {
+        Mesha: 'Aries (Mesha)',
+        Vrishabha: 'Taurus (Vrishabha)',
+        Mithuna: 'Gemini (Mithuna)',
+        Karka: 'Cancer (Karka)',
+        Simha: 'Leo (Simha)',
+        Kanya: 'Virgo (Kanya)',
+        Tula: 'Libra (Tula)',
+        Vrishchika: 'Scorpio (Vrishchika)',
+        Dhanu: 'Sagittarius (Dhanu)',
+        Makara: 'Capricorn (Makara)',
+        Kumbha: 'Aquarius (Kumbha)',
+        Meena: 'Pisces (Meena)',
+      };
+
+      const lagnaRashiNumber = Number(generated.lagna.rashiNumber || 1);
+      const planetsArray = Object.entries(generated.planets || {}).map(([planetName, p]: [string, any]) => {
+        const degInSign = Number(p.siderealLongitude || 0) % 30;
+        const degInt = Math.floor(degInSign);
+        const minInt = Math.floor((degInSign % 1) * 60);
+        const house = (((Number(p.rashiNumber || 1) - lagnaRashiNumber) + 12) % 12) + 1;
+        const nakOffset = Number(p.siderealLongitude || 0) % (360 / 27);
+        const pada = Math.min(4, Math.max(1, Math.floor(nakOffset / (360 / 108)) + 1));
+        return {
+          planet: planetName,
+          rashi: RASHI_LABEL[p.rashi] || p.rashi,
+          degree: `${String(degInt).padStart(2, '0')}° ${String(minInt).padStart(2, '0')}'`,
+          house,
+          isRetrograde: Boolean(p.isRetrograde),
+          nakshatra: p.nakshatra,
+          pada,
+        };
+      });
+
+      const sunPlanet: any = generated.planets?.Sun;
+      const sunSignLabel = sunPlanet?.rashi ? RASHI_LABEL[sunPlanet.rashi] || sunPlanet.rashi : 'Unknown';
+
+      const nowMs = Date.now();
+      const timeline = generated.dashas?.timeline || [];
+      const currentDasha = generated.dashas?.currentDasha;
+      const dashas = timeline.map((d: any) => {
+        const startMs = Date.parse(d.startDate);
+        const endMs = Date.parse(d.endDate);
+        const isCurrent =
+          currentDasha?.lord === d.lord && currentDasha?.startDate === d.startDate
+            ? true
+            : Number.isFinite(startMs) && Number.isFinite(endMs) && nowMs >= startMs && nowMs <= endMs;
+        return {
+          planet: d.lord,
+          startDate: d.startDate,
+          endDate: d.endDate,
+          isCurrent,
+        };
+      });
+
+      const mangal = generated.doshas?.mangalDosha;
+      const kaalSarp = generated.doshas?.kaalSarpDosha;
+      const doshas = [
+        {
+          name: 'Manglik Dosha',
+          isPresent: Boolean(mangal?.hasMangalDosha),
+          severity: mangal?.severity || 'None',
+          remedy: mangal?.hasMangalDosha
+            ? `Mars placed in House ${mangal.houseFromLagna} from Lagna. Reciting Hanuman Chalisa on Tuesdays and Mars remedies are recommended.`
+            : mangal?.isCancelled
+            ? `Mars in House ${mangal.houseFromLagna} has natural Dosha cancellation.`
+            : 'No Manglik affliction detected.',
+        },
+        {
+          name: 'Kaal Sarp Dosha',
+          isPresent: Boolean(kaalSarp?.hasKaalSarpDosha),
+          severity: kaalSarp?.hasKaalSarpDosha ? 'Active' : 'None',
+          remedy: kaalSarp?.description || 'Planets balanced across Rahu-Ketu axis.',
+        },
+      ];
+
+      res.status(200).json({
+        success: true,
+        data: {
+          customerName,
+          dateOfBirth: formatBirthDateVerbose(birthDateIso) || birthDateIso,
+          birthTime: formatBirthTime12h(birthTime24) || birthTime24,
+          birthPlace: birthPlace || 'India',
+          latitude,
+          longitude,
+          rashi: `${generated.moonDetails.rashiEnglish} (${generated.moonDetails.rashiSanskrit})`,
+          nakshatra: `${generated.moonDetails.nakshatra} (Pada ${generated.moonDetails.pada})`,
+          lagna: `${generated.lagna.rashiEnglish} (${generated.lagna.rashiSanskrit})`,
+          sunSign: sunSignLabel,
+          planets: planetsArray,
+          dashas,
+          doshas,
+          hasBirthData: true,
+        },
+      });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
     }

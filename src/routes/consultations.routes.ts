@@ -20,6 +20,7 @@ router.post('/:id/end', authenticate, validateUuidParam('id'), ConsultationsCont
 router.post('/:id/recording', authenticate, validateUuidParam('id'), CallsController.saveRecording);
 router.get('/:id/recording', authenticate, validateUuidParam('id'), CallsController.getRecording);
 router.get('/history', authenticate, validatePagination, ConsultationsController.listUserHistory);
+router.get('/:id/kundli', authenticate, validateUuidParam('id'), ConsultationsController.getCustomerKundli);
 router.get('/:id', authenticate, validateUuidParam('id'), ConsultationsController.getById);
 
 export default router;
