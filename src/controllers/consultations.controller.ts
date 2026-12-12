@@ -649,6 +649,7 @@ export class ConsultationsController {
       const consultation = await queryPostgresSingle(
         `SELECT c.*,
                 cp.full_name AS customer_name, cp.avatar_url AS customer_avatar,
+                COALESCE(cp.gender, ukp.gender) AS customer_gender,
                 COALESCE(cp.date_of_birth, ukp.birth_date) AS customer_dob,
                 COALESCE(cp.time_of_birth, ukp.birth_time) AS customer_birth_time,
                 COALESCE(cp.place_of_birth, ukp.birth_place) AS customer_birth_place,
@@ -666,7 +667,7 @@ export class ConsultationsController {
          FROM consultations c
          LEFT JOIN profiles cp ON c.user_id = cp.id
          LEFT JOIN LATERAL (
-           SELECT birth_date, birth_time, birth_place
+           SELECT gender, birth_date, birth_time, birth_place
            FROM user_kundli_profiles
            WHERE user_id = c.user_id
            ORDER BY created_at DESC
