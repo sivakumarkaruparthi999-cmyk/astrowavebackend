@@ -102,12 +102,18 @@ export class ChatController {
           messages = rawMessages.map((doc) => {
             const obj = doc.toObject ? doc.toObject() : doc;
             const msgId = (obj._id || doc._id || '').toString();
-            const effectiveRole =
-              obj.senderId === consultation.user_id
-                ? 'customer'
-                : obj.senderId === consultation.astrologer_id
-                ? 'astrologer'
-                : obj.senderRole || obj.sender || 'customer';
+            const isSystemMsg =
+              obj.senderRole === 'system' ||
+              obj.sender === 'system' ||
+              obj.messageType === 'system' ||
+              obj.type === 'system';
+            const effectiveRole = isSystemMsg
+              ? 'system'
+              : obj.senderId === consultation.user_id
+              ? 'customer'
+              : obj.senderId === consultation.astrologer_id
+              ? 'astrologer'
+              : obj.senderRole || obj.sender || 'customer';
 
             return {
               ...obj,
@@ -134,12 +140,18 @@ export class ChatController {
       if (messages.length === 0) {
         const memList = inMemoryChatStore.get(consultationId) || [];
         messages = memList.slice(-Number(limit)).map((m: any) => {
-          const effectiveRole =
-            m.senderId === consultation.user_id
-              ? 'customer'
-              : m.senderId === consultation.astrologer_id
-              ? 'astrologer'
-              : m.senderRole || m.sender || 'customer';
+          const isSystemMsg =
+            m.senderRole === 'system' ||
+            m.sender === 'system' ||
+            m.messageType === 'system' ||
+            m.type === 'system';
+          const effectiveRole = isSystemMsg
+            ? 'system'
+            : m.senderId === consultation.user_id
+            ? 'customer'
+            : m.senderId === consultation.astrologer_id
+            ? 'astrologer'
+            : m.senderRole || m.sender || 'customer';
           return {
             ...m,
             senderRole: effectiveRole,
