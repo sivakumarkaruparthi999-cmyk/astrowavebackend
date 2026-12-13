@@ -72,6 +72,8 @@ export class ChatController {
             content: r.content,
             text: r.content,
             mediaUrl: r.media_url,
+            media_url: r.media_url,
+            attachment_url: r.media_url,
             status: r.status,
             metadata: r.metadata,
             createdAt: r.created_at,
@@ -281,6 +283,8 @@ export class ChatController {
         content: effectiveContent,
         text: effectiveContent,
         mediaUrl: persistentMediaUrl,
+        media_url: persistentMediaUrl,
+        attachment_url: persistentMediaUrl,
         status: 'sent',
         metadata: metadata || {},
         createdAt: new Date(),
@@ -301,6 +305,9 @@ export class ChatController {
           saved.consultation_id = saved.consultationId;
           saved.senderId = saved.senderId || userId;
           saved.sender_id = saved.senderId;
+          saved.mediaUrl = saved.mediaUrl || persistentMediaUrl;
+          saved.media_url = saved.mediaUrl || persistentMediaUrl;
+          saved.attachment_url = saved.mediaUrl || persistentMediaUrl;
           saved.createdAt = saved.createdAt || new Date();
           saved.created_at = saved.createdAt;
 
