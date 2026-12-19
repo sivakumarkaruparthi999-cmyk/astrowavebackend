@@ -131,16 +131,17 @@ export async function verifyFirebaseIdToken(token: string, isTestMode = false): 
     throw new Error('Firebase ID token is required');
   }
 
-  // Support development sandbox / emulator test tokens
+  // Support test tokens strictly when running automated Jest test suites (NODE_ENV=test)
   if (token.startsWith('test_firebase_')) {
+    if (process.env.NODE_ENV !== 'test' || !isTestMode) {
+      throw new Error('Mock Firebase test tokens are disabled. Please verify using real Firebase Authentication.');
+    }
     const parts = token.replace('test_firebase_', '').split('_');
     const provider = parts[0] || 'phone';
     const identifier = parts.slice(1).join('_') || 'test-user-id';
 
     const isEmail = identifier.includes('@');
     const isPhone = identifier.startsWith('+') || /^\d+$/.test(identifier);
-
-    console.log('[Firebase Auth Diagnostic] Verified dev/test token for:', identifier);
 
     return {
       uid: `test_uid_${identifier.replace(/[^a-zA-Z0-9]/g, '_')}`,
