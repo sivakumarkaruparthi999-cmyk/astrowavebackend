@@ -60,6 +60,7 @@ export async function runMigrations(closePool: boolean = true) {
       '031_strict_astrologer_joined_billing.sql',
       '032_astrologer_25_percent_share.sql',
       '033_platform_upgrades_and_fixes.sql',
+      '034_horoscope_and_kundli_fixes.sql',
     ];
 
     let appliedCount = 0;

@@ -25,6 +25,10 @@ export const RECHARGE_PACKAGES: RechargePackage[] = PREDEFINED_RECHARGE_BASE_AMO
   };
 });
 
+const PACKAGE_BY_TOTAL_INR = new Map<number, RechargePackage>(
+  RECHARGE_PACKAGES.map((pkg) => [pkg.totalAmount, pkg])
+);
+
 export function getRechargePackageById(packageId?: string | null): RechargePackage | null {
   if (!packageId) return null;
   const clean = String(packageId).trim().toLowerCase();
@@ -34,7 +38,8 @@ export function getRechargePackageById(packageId?: string | null): RechargePacka
 /**
  * Resolves authoritative wallet recharge breakdown while preventing GST double-taxation:
  * - If packageId is provided, uses the authoritative backend package base amount and applies 18% GST once.
- * - If taxInclusive is true (caller already included 18% GST), extracts base = total / 1.18 and gst = total - base.
+ * - If taxInclusive is true OR an unspecified caller submits an already GST-inclusive package total
+ *   (₹118, ₹236, ₹354, ₹590, ₹1180), extracts base = total / 1.18 and gst = total - base without taxing twice.
  * - Otherwise treats amountInr as base wallet credit (excluding GST) and computes 18% GST once.
  */
 export function resolveWalletRechargePricing(params: {
@@ -64,8 +69,21 @@ export function resolveWalletRechargePricing(params: {
     throw new Error('Valid numeric recharge amount is required');
   }
 
+  const cleanAmount = Math.round(raw * 100) / 100;
+  const matchedInclusivePkg =
+    params.taxInclusive !== false ? PACKAGE_BY_TOTAL_INR.get(cleanAmount) : undefined;
+  if (matchedInclusivePkg) {
+    return {
+      packageId: matchedInclusivePkg.id,
+      baseAmount: matchedInclusivePkg.baseAmount,
+      gstAmount: matchedInclusivePkg.gstAmount,
+      totalAmount: matchedInclusivePkg.totalAmount,
+      taxInclusiveExtracted: true,
+    };
+  }
+
   if (params.taxInclusive) {
-    const cleanTotal = Math.round(raw * 100) / 100;
+    const cleanTotal = cleanAmount;
     const extractedBase = Math.round((cleanTotal / (1 + WALLET_RECHARGE_GST_RATE)) * 100) / 100;
     const extractedGst = Math.round((cleanTotal - extractedBase) * 100) / 100;
     return {
@@ -77,7 +95,7 @@ export function resolveWalletRechargePricing(params: {
     };
   }
 
-  const breakdown = calculateWalletRechargeBreakdown(raw);
+  const breakdown = calculateWalletRechargeBreakdown(cleanAmount);
   const matchingPkg = RECHARGE_PACKAGES.find((p) => p.baseAmount === breakdown.baseAmount);
   return {
     packageId: matchingPkg?.id || null,

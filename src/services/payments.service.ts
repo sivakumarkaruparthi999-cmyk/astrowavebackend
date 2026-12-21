@@ -93,7 +93,7 @@ export class PaymentsService {
       amount,
       packageId,
       muhuratOrderId,
-      taxInclusive = false,
+      taxInclusive,
       currency = 'INR',
       purpose = 'wallet_topup',
       consultationId,

@@ -74,7 +74,9 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
   let gstAmountInr = 0;
   let resolvedPackageId: string | null = String(packageId || package_id || notes?.package_id || '').trim() || null;
   const resolvedMuhuratOrderId = String(muhuratOrderId || muhurat_order_id || notes?.muhurat_order_id || '').trim() || null;
-  const isTaxInclusive = Boolean(taxInclusive ?? tax_inclusive ?? notes?.tax_inclusive);
+  const rawTaxInclusive = taxInclusive ?? tax_inclusive ?? notes?.tax_inclusive;
+  const isTaxInclusive: boolean | undefined =
+    rawTaxInclusive === undefined ? undefined : Boolean(rawTaxInclusive);
   const purpose = String(notes?.purpose || req.body?.purpose || (resolvedMuhuratOrderId ? 'muhurat_booking' : '')).trim();
   const isRecharge = isWalletRechargePurpose(purpose) || Boolean(resolvedPackageId);
   const internalOrderId = notes?.order_id || req.body?.order_id;
@@ -271,7 +273,7 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
         effectivePurpose,
         resolvedPackageId,
         resolvedMuhuratOrderId,
-        isTaxInclusive,
+        Boolean(isTaxInclusive),
         upperCurrency,
         desc,
       ]

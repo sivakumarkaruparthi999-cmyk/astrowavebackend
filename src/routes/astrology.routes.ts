@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { AstrologyEngineService } from '../services/astrology.service.js';
+import { HoroscopeService, normalizeZodiacSign, getIstDateString } from '../services/horoscope.service.js';
 import { normalizeBirthTime24h } from '../utils/birth-time.js';
 
 const router = Router();
@@ -108,6 +109,63 @@ router.post('/muhurat/calculate', (req: Request, res: Response): void => {
 
     const data = AstrologyEngineService.calculateMuhurat(dateStr, lat, lng);
     res.status(200).json({ success: true, data });
+  } catch (err) {
+    res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// 4. Daily Horoscope (All 12 signs or single sign, strictly keyed by IST date & sign)
+router.get('/horoscope', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const dateParam = typeof req.query.date === 'string' && req.query.date.trim() ? req.query.date.trim() : undefined;
+    if (dateParam && (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam) || isNaN(Date.parse(dateParam)))) {
+      res.status(400).json({ success: false, error: 'Invalid date parameter (expected YYYY-MM-DD)' });
+      return;
+    }
+
+    const signParam = typeof req.query.sign === 'string' && req.query.sign.trim() ? req.query.sign.trim() : null;
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Vary', 'Accept-Language');
+
+    if (signParam) {
+      if (!normalizeZodiacSign(signParam)) {
+        res.status(400).json({ success: false, error: `Unknown zodiac sign: ${signParam}` });
+        return;
+      }
+      const record = await HoroscopeService.getDailyHoroscope(signParam, dateParam);
+      res.status(200).json({ success: true, data: record });
+      return;
+    }
+
+    const all = await HoroscopeService.getAllDailyHoroscopes(dateParam);
+    res.status(200).json({
+      success: true,
+      dateIst: all.dateIst,
+      timezone: all.timezone,
+      data: all.signs,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+router.get('/horoscope/:sign', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { sign } = req.params;
+    const dateParam = typeof req.query.date === 'string' && req.query.date.trim() ? req.query.date.trim() : undefined;
+    if (dateParam && (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam) || isNaN(Date.parse(dateParam)))) {
+      res.status(400).json({ success: false, error: 'Invalid date parameter (expected YYYY-MM-DD)' });
+      return;
+    }
+
+    if (!normalizeZodiacSign(sign)) {
+      res.status(400).json({ success: false, error: `Unknown zodiac sign: ${sign}` });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const record = await HoroscopeService.getDailyHoroscope(sign, dateParam || getIstDateString());
+    res.status(200).json({ success: true, data: record });
   } catch (err) {
     res.status(500).json({ success: false, error: (err as Error).message });
   }

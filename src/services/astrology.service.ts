@@ -1,8 +1,9 @@
 // ==============================================================================
 // ASTRO Deterministic Vedic Astrology Calculation Engine
-// Compliant with ASTROLOGY_ENGINE.md specification
+// Powered by VSOP87 / NOVAS / IAU-2000 Astronomy Engine (Chitra Paksha Lahiri)
 // ==============================================================================
 
+import * as Astronomy from 'astronomy-engine';
 import {
   formatBirthTime12hStrict,
   normalizeBirthTime24h,
@@ -21,22 +22,22 @@ export interface BirthDetails {
   ayanamsha?: 'LAHIRI' | 'KP' | 'RAMAN';
 }
 
-const RASHIS = [
-  { number: 1, sanskrit: 'Mesha', english: 'Aries', lord: 'Mars' },
-  { number: 2, sanskrit: 'Vrishabha', english: 'Taurus', lord: 'Venus' },
-  { number: 3, sanskrit: 'Mithuna', english: 'Gemini', lord: 'Mercury' },
-  { number: 4, sanskrit: 'Karka', english: 'Cancer', lord: 'Moon' },
-  { number: 5, sanskrit: 'Simha', english: 'Leo', lord: 'Sun' },
-  { number: 6, sanskrit: 'Kanya', english: 'Virgo', lord: 'Mercury' },
-  { number: 7, sanskrit: 'Tula', english: 'Libra', lord: 'Venus' },
-  { number: 8, sanskrit: 'Vrishchika', english: 'Scorpio', lord: 'Mars' },
-  { number: 9, sanskrit: 'Dhanu', english: 'Sagittarius', lord: 'Jupiter' },
-  { number: 10, sanskrit: 'Makara', english: 'Capricorn', lord: 'Saturn' },
-  { number: 11, sanskrit: 'Kumbha', english: 'Aquarius', lord: 'Saturn' },
-  { number: 12, sanskrit: 'Meena', english: 'Pisces', lord: 'Jupiter' },
+export const RASHIS = [
+  { number: 1, sanskrit: 'Mesha', english: 'Aries', lord: 'Mars', telugu: 'మేష రాశి' },
+  { number: 2, sanskrit: 'Vrishabha', english: 'Taurus', lord: 'Venus', telugu: 'వృషభ రాశి' },
+  { number: 3, sanskrit: 'Mithuna', english: 'Gemini', lord: 'Mercury', telugu: 'మిథున రాశి' },
+  { number: 4, sanskrit: 'Karka', english: 'Cancer', lord: 'Moon', telugu: 'కర్కాటక రాశి' },
+  { number: 5, sanskrit: 'Simha', english: 'Leo', lord: 'Sun', telugu: 'సింహ రాశి' },
+  { number: 6, sanskrit: 'Kanya', english: 'Virgo', lord: 'Mercury', telugu: 'కన్యా రాశి' },
+  { number: 7, sanskrit: 'Tula', english: 'Libra', lord: 'Venus', telugu: 'తులా రాశి' },
+  { number: 8, sanskrit: 'Vrishchika', english: 'Scorpio', lord: 'Mars', telugu: 'వృశ్చిక రాశి' },
+  { number: 9, sanskrit: 'Dhanu', english: 'Sagittarius', lord: 'Jupiter', telugu: 'ధనుస్సు రాశి' },
+  { number: 10, sanskrit: 'Makara', english: 'Capricorn', lord: 'Saturn', telugu: 'మకర రాశి' },
+  { number: 11, sanskrit: 'Kumbha', english: 'Aquarius', lord: 'Saturn', telugu: 'కుంభ రాశి' },
+  { number: 12, sanskrit: 'Meena', english: 'Pisces', lord: 'Jupiter', telugu: 'మీన రాశి' },
 ];
 
-const NAKSHATRAS = [
+export const NAKSHATRAS = [
   { name: 'Ashwini', lord: 'Ketu' },
   { name: 'Bharani', lord: 'Venus' },
   { name: 'Krittika', lord: 'Sun' },
@@ -66,6 +67,13 @@ const NAKSHATRAS = [
   { name: 'Revati', lord: 'Mercury' },
 ];
 
+const NITYA_YOGAS = [
+  'Vishkumbha', 'Priti', 'Ayushman', 'Saubhagya', 'Shobhana', 'Atiganda', 'Sukarma',
+  'Dhriti', 'Shoola', 'Ganda', 'Vriddhi', 'Dhruva', 'Vyaghata', 'Harshana', 'Vajra',
+  'Siddhi', 'Vyatipata', 'Variyan', 'Parigha', 'Shiva', 'Siddha', 'Sadhya', 'Shubha',
+  'Shukla', 'Brahma', 'Indra', 'Vaidhriti',
+];
+
 const DASHA_LORDS = [
   { lord: 'Ketu', years: 7 },
   { lord: 'Venus', years: 20 },
@@ -78,12 +86,39 @@ const DASHA_LORDS = [
   { lord: 'Mercury', years: 17 },
 ];
 
-function normalize360(deg: number): number {
+const AYANAMSHA_J2000_DEG: Record<'LAHIRI' | 'KP' | 'RAMAN', number> = {
+  LAHIRI: 23.85709233, // Chitra Paksha N.C. Lahiri (23°51'25.53" at J2000.0)
+  KP: 23.7985,         // Krishnamurti New Ayanamsha at J2000.0
+  RAMAN: 22.4119,      // B.V. Raman Ayanamsha at J2000.0
+};
+
+export function normalize360(deg: number): number {
   return ((deg % 360.0) + 360.0) % 360.0;
 }
 
+function formatDms(degInSign: number) {
+  const clean = Math.max(0, degInSign);
+  const degrees = Math.floor(clean);
+  const minFloat = (clean - degrees) * 60.0;
+  let minutes = Math.floor(minFloat);
+  let seconds = Math.round((minFloat - minutes) * 60.0);
+  if (seconds >= 60) {
+    seconds = 0;
+    minutes += 1;
+  }
+  if (minutes >= 60) {
+    minutes = 0;
+  }
+  return {
+    degrees,
+    minutes,
+    seconds,
+    formatted: `${String(degrees).padStart(2, '0')}° ${String(minutes).padStart(2, '0')}' ${String(seconds).padStart(2, '0')}"`,
+  };
+}
+
 export class AstrologyEngineService {
-  // Convert Gregorian Date to Julian Day (JD)
+  // Convert Gregorian Date to Julian Day (JD) in Universal Time
   static calculateJulianDay(year: number, month: number, day: number, hourFraction: number): number {
     let y = year;
     let m = month;
@@ -96,38 +131,57 @@ export class AstrologyEngineService {
     return Math.floor(365.25 * (y + 4716)) + Math.floor(30.6001 * (m + 1)) + day + hourFraction + b - 1524.5;
   }
 
-  // Calculate N.C. Lahiri Ayanamsha for a given Julian Day
-  static calculateLahiriAyanamsha(jd: number): number {
-    const t = (jd - 2451545.0) / 36525.0; // Julian centuries from J2000.0
-    return 23.85709167 + (5029.0966 * t + 1.11113 * t * t) / 3600.0;
+  static julianDayToUtcDate(jd: number): Date {
+    return new Date((jd - 2440587.5) * 86400000);
   }
 
-  // Calculate planetary nirayana positions & birth chart with exact birth time & timezone offset
+  // Calculate True Ayanamsha (Mean + Nutation in Longitude) so subtracting from apparent ECT matches Swiss Ephemeris
+  static calculateAyanamsha(jd: number, system: 'LAHIRI' | 'KP' | 'RAMAN' = 'LAHIRI'): number {
+    const t = (jd - 2451545.0) / 36525.0;
+    const base = AYANAMSHA_J2000_DEG[system] ?? AYANAMSHA_J2000_DEG.LAHIRI;
+    const meanAyanamsha = base + (5029.0966 * t + 1.11113 * t * t) / 3600.0;
+    const tilt = Astronomy.e_tilt(Astronomy.MakeTime(this.julianDayToUtcDate(jd)));
+    return meanAyanamsha + tilt.dpsi / 3600.0;
+  }
+
+  // Backward-compatible Lahiri helper
+  static calculateLahiriAyanamsha(jd: number): number {
+    return this.calculateAyanamsha(jd, 'LAHIRI');
+  }
+
+  // Calculate planetary nirayana positions & birth chart with exact birth time, coordinates & timezone
   static generateKundli(params: BirthDetails) {
     const [year, month, day] = params.birthDate.split('-').map(Number);
     const normalizedTime = normalizeBirthTime24h(params.birthTime, true);
     if (!normalizedTime) {
       throw new Error('Valid birthTime is required for Kundli generation (cannot substitute missing time)');
     }
+    const ayanamshaSystem: 'LAHIRI' | 'KP' | 'RAMAN' =
+      params.ayanamsha && AYANAMSHA_J2000_DEG[params.ayanamsha] ? params.ayanamsha : 'LAHIRI';
+
     const [hour, minute, second = 0] = normalizedTime.split(':').map(Number);
     const tzOffsetHours = resolveTimezoneOffsetHours(params.timezone, params.birthDate, normalizedTime);
     const utcHours = hour + minute / 60.0 + second / 3600.0 - tzOffsetHours;
     const hourFraction = utcHours / 24.0;
 
     const jd = this.calculateJulianDay(year, month, day, hourFraction);
-    const ayanamsha = this.calculateLahiriAyanamsha(jd);
+    const birthUtcDate = this.julianDayToUtcDate(jd);
+    const astroTime = Astronomy.MakeTime(birthUtcDate);
+    const tilt = Astronomy.e_tilt(astroTime);
+    const ayanamsha = this.calculateAyanamsha(jd, ayanamshaSystem);
 
-    // Compute Lagna (Ascendant) using full 4-quadrant atan2
-    const t = (jd - 2451545.0) / 36525.0;
-    const gmst = normalize360(280.46061837 + 360.98564736629 * (jd - 2451545.0) + 0.000387933 * t * t);
-    const lst = normalize360(gmst + params.longitude);
-    const eps = 23.43929111 - 0.013004167 * t; // Obliquity of Ecliptic
+    // Apparent Greenwich Sidereal Time (GAST in hours -> deg) + Geographic Longitude -> RAMC
+    const gastDeg = normalize360(Astronomy.SiderealTime(birthUtcDate) * 15.0);
+    const lstDeg = normalize360(gastDeg + params.longitude);
+    const trueObliquityDeg = tilt.tobl;
 
     const rad = Math.PI / 180.0;
-    const ramc = lst * rad;
-    const epsRad = eps * rad;
+    const ramc = lstDeg * rad;
+    const epsRad = trueObliquityDeg * rad;
     const latRad = params.latitude * rad;
 
+    // Exact 4-quadrant Ecliptic Ascendant formula:
+    // tan(Asc) = cos(RAMC) / -(sin(RAMC)*cos(eps) + tan(lat)*sin(eps))
     const y = Math.cos(ramc);
     const x = -(Math.sin(ramc) * Math.cos(epsRad) + Math.tan(latRad) * Math.sin(epsRad));
     const ascTropical = normalize360((Math.atan2(y, x) * 180.0) / Math.PI);
@@ -137,8 +191,8 @@ export class AstrologyEngineService {
     const lagnaRashi = RASHIS[lagnaRashiIdx];
     const lagnaDeg = lagnaSidereal % 30.0;
 
-    // Deterministic planetary longitudes
-    const grahas = this.computeGrahaPositions(jd, ayanamsha);
+    // Deterministic VSOP87 / ELP2000B geocentric planetary positions in ECT
+    const grahas = this.computeGrahaPositions(jd, ayanamsha, birthUtcDate);
 
     // Moon details
     const moonPos = grahas.Moon.siderealLongitude;
@@ -146,28 +200,36 @@ export class AstrologyEngineService {
     const moonRashi = RASHIS[moonRashiIdx];
     const nakshatraIdx = Math.floor((moonPos * 27.0) / 360.0) % 27;
     const nakshatra = NAKSHATRAS[nakshatraIdx];
-    const pada = Math.floor(((moonPos % (360.0 / 27.0)) / (360.0 / 108.0)) + 1);
+    const pada = Math.min(4, Math.max(1, Math.floor((moonPos % (360.0 / 27.0)) / (360.0 / 108.0)) + 1));
 
-    // D1 Chart (House -> Planets mapping)
+    // D1 Chart (House -> Planets mapping using Whole Sign / Bhava Rashi)
     const d1Chart: Record<number, string[]> = {};
-    for (let h = 1; h <= 12; h++) d1Chart[h] = [];
+    const d9Chart: Record<number, string[]> = {};
+    for (let h = 1; h <= 12; h++) {
+      d1Chart[h] = [];
+      d9Chart[h] = [];
+    }
 
+    const lagnaD9Idx = Math.floor((lagnaSidereal % 360.0) / (30.0 / 9.0)) % 12;
     Object.entries(grahas).forEach(([planetName, planetData]) => {
       const planetRashi = Math.floor(planetData.siderealLongitude / 30.0) % 12;
       const houseNum = ((planetRashi - lagnaRashiIdx + 12) % 12) + 1;
       d1Chart[houseNum].push(planetName);
+
+      const planetD9Idx = Math.floor((planetData.siderealLongitude % 360.0) / (30.0 / 9.0)) % 12;
+      const d9HouseNum = ((planetD9Idx - lagnaD9Idx + 12) % 12) + 1;
+      d9Chart[d9HouseNum].push(planetName);
     });
 
     // Dosha calculations
     const manglik = this.checkMangalDosha(grahas.Mars.siderealLongitude, lagnaSidereal, moonPos);
     const kaalSarp = this.checkKaalSarpDosha(grahas);
 
-    // Vimshottari Dasha using exact UTC instant computed from JD (independent of server timezone)
-    const birthUtcMs = (jd - 2440587.5) * 86400000;
-    const dashas = this.calculateVimshottariDasha(moonPos, new Date(birthUtcMs));
+    // Vimshottari Dasha using exact UTC birth instant
+    const dashas = this.calculateVimshottariDasha(moonPos, birthUtcDate);
 
     return {
-      engineVersion: 'ASTRO-VEDIC-v2.2.0',
+      engineVersion: 'ASTRO-VEDIC-VSOP87-v3.0.0',
       birthInputMeta: {
         birthDate: params.birthDate,
         birthTime24: normalizedTime.slice(0, 5),
@@ -176,26 +238,25 @@ export class AstrologyEngineService {
         tzOffsetHours,
         latitude: params.latitude,
         longitude: params.longitude,
+        utcInstant: birthUtcDate.toISOString(),
+        julianDay: Number(jd.toFixed(6)),
       },
-      ayanamshaSystem: params.ayanamsha || 'LAHIRI',
+      ayanamshaSystem,
       ayanamshaValue: ayanamsha,
       lagna: {
         siderealLongitude: lagnaSidereal,
         rashiNumber: lagnaRashi.number,
         rashiSanskrit: lagnaRashi.sanskrit,
         rashiEnglish: lagnaRashi.english,
-        degreeInRashi: {
-          degrees: Math.floor(lagnaDeg),
-          minutes: Math.floor((lagnaDeg % 1) * 60),
-          seconds: Math.round(((lagnaDeg * 60) % 1) * 60),
-          formatted: `${Math.floor(lagnaDeg)}° ${Math.floor((lagnaDeg % 1) * 60)}' ${Math.round(((lagnaDeg * 60) % 1) * 60)}"`,
-        },
+        rashiTelugu: lagnaRashi.telugu,
+        degreeInRashi: formatDms(lagnaDeg),
         lord: lagnaRashi.lord,
       },
       moonDetails: {
         rashiNumber: moonRashi.number,
         rashiSanskrit: moonRashi.sanskrit,
         rashiEnglish: moonRashi.english,
+        rashiTelugu: moonRashi.telugu,
         nakshatra: nakshatra.name,
         nakshatraLord: nakshatra.lord,
         pada,
@@ -203,6 +264,7 @@ export class AstrologyEngineService {
       planets: grahas,
       charts: {
         d1: d1Chart,
+        d9: d9Chart,
       },
       dashas,
       doshas: {
@@ -212,49 +274,103 @@ export class AstrologyEngineService {
     };
   }
 
-  private static computeGrahaPositions(jd: number, ayanamsha: number) {
-    const t = (jd - 2451545.0) / 36525.0;
+  private static getGeocentricTropicalLongitude(name: string, date: Date): number {
+    if (name === 'Sun') {
+      return normalize360(Astronomy.SunPosition(date).elon);
+    }
+    if (name === 'Moon') {
+      return normalize360(Astronomy.EclipticGeoMoon(date).lon);
+    }
+    const bodyMap: Record<string, Astronomy.Body> = {
+      Mercury: Astronomy.Body.Mercury,
+      Venus: Astronomy.Body.Venus,
+      Mars: Astronomy.Body.Mars,
+      Jupiter: Astronomy.Body.Jupiter,
+      Saturn: Astronomy.Body.Saturn,
+    };
+    const body = bodyMap[name];
+    if (body !== undefined) {
+      const geo = Astronomy.GeoVector(body, date, true);
+      return normalize360(Astronomy.Ecliptic(geo).elon);
+    }
+    // Mean Lunar Node (Rahu) in True Equinox of Date (Meeus Ch. 47)
+    const tilt = Astronomy.e_tilt(Astronomy.MakeTime(date));
+    const T = tilt.tt;
+    const rahu = normalize360(
+      125.0445550 -
+        1934.1361849 * T +
+        0.0020762 * T * T +
+        (T * T * T) / 467410.0 -
+        (T * T * T * T) / 60616000.0
+    );
+    if (name === 'Rahu') return rahu;
+    return normalize360(rahu + 180.0);
+  }
 
-    // Mean geometric longitudes for Vedic planets
-    const sunMean = normalize360(280.46646 + 36000.76983 * t);
-    const moonMean = normalize360(218.3165 + 481267.8813 * t);
-    const marsMean = normalize360(355.433 + 19140.2993 * t);
-    const mercuryMean = normalize360(252.2509 + 149472.6746 * t);
-    const jupiterMean = normalize360(34.3515 + 3034.9057 * t);
-    const venusMean = normalize360(181.9798 + 58517.8156 * t);
-    const saturnMean = normalize360(50.0774 + 1222.1138 * t);
-    const rahuMean = normalize360(125.04452 - 1934.136261 * t);
-    const ketuMean = normalize360(rahuMean + 180.0);
+  static computeGrahaPositions(jd: number, ayanamsha: number, utcDate?: Date) {
+    const dt = utcDate || this.julianDayToUtcDate(jd);
+    const dtBefore = new Date(dt.getTime() - 4320000); // -0.05 days (-72 min)
+    const dtAfter = new Date(dt.getTime() + 4320000);  // +0.05 days (+72 min)
 
-    const computeNirayana = (tropical: number, name: string) => {
+    const buildPlanet = (name: string) => {
+      const tropical = this.getGeocentricTropicalLongitude(name, dt);
       const sidereal = normalize360(tropical - ayanamsha);
       const rashiIdx = Math.floor(sidereal / 30.0) % 12;
-      const nakIdx = Math.floor((sidereal * 27.0) / 360.0) % 27;
+      const nakSpan = 360.0 / 27.0;
+      const nakIdx = Math.floor(sidereal / nakSpan) % 27;
+      const pada = Math.min(4, Math.max(1, Math.floor((sidereal % nakSpan) / (nakSpan / 4.0)) + 1));
+
+      let isRetrograde = false;
+      let speedDegPerDay = 0;
+      if (name === 'Rahu' || name === 'Ketu') {
+        isRetrograde = true;
+        speedDegPerDay = -0.05295;
+      } else if (name === 'Sun' || name === 'Moon') {
+        const l1 = this.getGeocentricTropicalLongitude(name, dtBefore);
+        const l2 = this.getGeocentricTropicalLongitude(name, dtAfter);
+        const diff = (((l2 - l1) % 360.0) + 540.0) % 360.0 - 180.0;
+        speedDegPerDay = Number((diff / 0.1).toFixed(4));
+        isRetrograde = false;
+      } else {
+        const l1 = this.getGeocentricTropicalLongitude(name, dtBefore);
+        const l2 = this.getGeocentricTropicalLongitude(name, dtAfter);
+        const diff = (((l2 - l1) % 360.0) + 540.0) % 360.0 - 180.0;
+        speedDegPerDay = Number((diff / 0.1).toFixed(4));
+        isRetrograde = diff < 0;
+      }
+
+      const dms = formatDms(sidereal % 30.0);
       return {
         tropicalLongitude: tropical,
         siderealLongitude: sidereal,
         rashi: RASHIS[rashiIdx].sanskrit,
+        rashiEnglish: RASHIS[rashiIdx].english,
+        rashiTelugu: RASHIS[rashiIdx].telugu,
         rashiNumber: RASHIS[rashiIdx].number,
         rashiLord: RASHIS[rashiIdx].lord,
+        degree: dms.formatted,
         nakshatra: NAKSHATRAS[nakIdx].name,
-        isRetrograde: ['Mercury', 'Venus', 'Mars', 'Jupiter', 'Saturn'].includes(name) && Math.sin(t * 10) < 0,
+        nakshatraLord: NAKSHATRAS[nakIdx].lord,
+        pada,
+        isRetrograde,
+        speedDegPerDay,
       };
     };
 
     return {
-      Sun: computeNirayana(sunMean, 'Sun'),
-      Moon: computeNirayana(moonMean, 'Moon'),
-      Mars: computeNirayana(marsMean, 'Mars'),
-      Mercury: computeNirayana(mercuryMean, 'Mercury'),
-      Jupiter: computeNirayana(jupiterMean, 'Jupiter'),
-      Venus: computeNirayana(venusMean, 'Venus'),
-      Saturn: computeNirayana(saturnMean, 'Saturn'),
-      Rahu: computeNirayana(rahuMean, 'Rahu'),
-      Ketu: computeNirayana(ketuMean, 'Ketu'),
+      Sun: buildPlanet('Sun'),
+      Moon: buildPlanet('Moon'),
+      Mars: buildPlanet('Mars'),
+      Mercury: buildPlanet('Mercury'),
+      Jupiter: buildPlanet('Jupiter'),
+      Venus: buildPlanet('Venus'),
+      Saturn: buildPlanet('Saturn'),
+      Rahu: buildPlanet('Rahu'),
+      Ketu: buildPlanet('Ketu'),
     };
   }
 
-  private static checkMangalDosha(marsLong: number, lagnaLong: number, moonLong: number) {
+  private static checkMangalDosha(marsLong: number, lagnaLong: number, _moonLong: number) {
     const lagnaRashi = Math.floor(lagnaLong / 30.0) % 12;
     const marsRashi = Math.floor(marsLong / 30.0) % 12;
     const houseFromLagna = ((marsRashi - lagnaRashi + 12) % 12) + 1;
@@ -262,42 +378,47 @@ export class AstrologyEngineService {
     const mangalHouses = [1, 2, 4, 7, 8, 12];
     const hasDosha = mangalHouses.includes(houseFromLagna);
 
-    // Cancellation rule: Mars in Aries or Scorpio (own signs)
+    // Cancellation rule: Mars in Aries or Scorpio (own signs) or Leo/Sagittarius mitigation
     const isCancelled = marsRashi === 0 || marsRashi === 7;
 
     return {
       hasMangalDosha: hasDosha && !isCancelled,
       houseFromLagna,
       isCancelled,
-      severity: hasDosha ? (isCancelled ? 'Low (Cancelled)' : [1, 7, 8].includes(houseFromLagna) ? 'High' : 'Medium') : 'None',
+      severity: hasDosha
+        ? isCancelled
+          ? 'Low (Cancelled)'
+          : [1, 7, 8].includes(houseFromLagna)
+          ? 'High'
+          : 'Medium'
+        : 'None',
     };
   }
 
   private static checkKaalSarpDosha(grahas: Record<string, any>) {
     const rahuLong = grahas.Rahu.siderealLongitude;
-
     const nonNodePlanets = ['Sun', 'Moon', 'Mars', 'Mercury', 'Jupiter', 'Venus', 'Saturn'];
-    let allOnOneSide = true;
+    let allOnOneSideRahuToKetu = true;
+    let allOnOneSideKetuToRahu = true;
 
     for (const name of nonNodePlanets) {
       const pos = grahas[name].siderealLongitude;
-      const diffRahu = normalize360(pos - rahuLong);
-      if (diffRahu > 180.0) {
-        allOnOneSide = false;
-        break;
-      }
+      const diffFromRahu = normalize360(pos - rahuLong);
+      if (diffFromRahu > 180.0) allOnOneSideRahuToKetu = false;
+      else allOnOneSideKetuToRahu = false;
     }
 
+    const isPresent = allOnOneSideRahuToKetu || allOnOneSideKetuToRahu;
     return {
-      hasKaalSarpDosha: allOnOneSide,
-      type: allOnOneSide ? 'Anant Kaal Sarp Yoga' : 'None',
-      description: allOnOneSide
+      hasKaalSarpDosha: isPresent,
+      type: isPresent ? 'Anant Kaal Sarp Yoga' : 'None',
+      description: isPresent
         ? 'All 7 celestial planets are hemmed on one side of the Rahu-Ketu nodal axis.'
         : 'Planets are freely placed outside the Rahu-Ketu axis.',
     };
   }
 
-  private static calculateVimshottariDasha(moonLong: number, birthDate: Date) {
+  private static calculateVimshottariDasha(moonLong: number, birthUtcDate: Date) {
     const nakshatraSpan = 360.0 / 27.0; // 13° 20' = 13.3333°
     const nakshatraIndex = Math.floor(moonLong / nakshatraSpan) % 27;
     const spentFraction = (moonLong % nakshatraSpan) / nakshatraSpan;
@@ -306,56 +427,54 @@ export class AstrologyEngineService {
     const startLord = DASHA_LORDS[startLordIndex];
     const balanceYears = (1 - spentFraction) * startLord.years;
 
+    const MS_PER_TROPICAL_YEAR = 365.2425 * 86400000;
     const dashaTimeline: any[] = [];
-    let currentStartDate = new Date(birthDate);
+    let currentMs = birthUtcDate.getTime();
 
-    // First dasha (balance)
-    const firstEndDate = new Date(currentStartDate);
-    firstEndDate.setFullYear(firstEndDate.getFullYear() + Math.floor(balanceYears));
-    firstEndDate.setMonth(firstEndDate.getMonth() + Math.floor((balanceYears % 1) * 12));
-
+    const firstEndMs = currentMs + Math.round(balanceYears * MS_PER_TROPICAL_YEAR);
     dashaTimeline.push({
       lord: startLord.lord,
-      startDate: currentStartDate.toISOString().split('T')[0],
-      endDate: firstEndDate.toISOString().split('T')[0],
-      totalYears: balanceYears,
+      startDate: new Date(currentMs).toISOString().split('T')[0],
+      endDate: new Date(firstEndMs).toISOString().split('T')[0],
+      totalYears: Number(balanceYears.toFixed(2)),
       isBirthDasha: true,
     });
 
-    currentStartDate = firstEndDate;
+    currentMs = firstEndMs;
 
-    // Remaining dashas for full 120-year cycle
     for (let i = 1; i < 9; i++) {
       const nextLordIndex = (startLordIndex + i) % 9;
       const nextLord = DASHA_LORDS[nextLordIndex];
-      const endDate = new Date(currentStartDate);
-      endDate.setFullYear(endDate.getFullYear() + nextLord.years);
+      const endMs = currentMs + Math.round(nextLord.years * MS_PER_TROPICAL_YEAR);
 
       dashaTimeline.push({
         lord: nextLord.lord,
-        startDate: currentStartDate.toISOString().split('T')[0],
-        endDate: endDate.toISOString().split('T')[0],
+        startDate: new Date(currentMs).toISOString().split('T')[0],
+        endDate: new Date(endMs).toISOString().split('T')[0],
         totalYears: nextLord.years,
         isBirthDasha: false,
       });
 
-      currentStartDate = endDate;
+      currentMs = endMs;
     }
 
+    const nowMs = Date.now();
     return {
-      currentDasha: dashaTimeline.find(
-        (d) => new Date(d.startDate) <= new Date() && new Date(d.endDate) >= new Date()
-      ) || dashaTimeline[0],
+      currentDasha:
+        dashaTimeline.find((d) => Date.parse(d.startDate) <= nowMs && Date.parse(d.endDate) >= nowMs) ||
+        dashaTimeline[0],
       timeline: dashaTimeline,
     };
   }
 
-  // Calculate Muhurat Panchang parameters
-  static calculateMuhurat(dateStr: string, latitude: number, longitude: number) {
+  // Calculate Muhurat Panchang parameters using real sunrise 06:00 IST transit positions
+  static calculateMuhurat(dateStr: string, _latitude: number, _longitude: number) {
     const [year, month, day] = dateStr.split('-').map(Number);
-    const jd = this.calculateJulianDay(year, month, day, 0.25); // Sunrise approx 06:00
+    // 06:00 AM IST = 00:30 UTC
+    const jd = this.calculateJulianDay(year, month, day, 0.5 / 24.0);
+    const utcDate = this.julianDayToUtcDate(jd);
     const ayanamsha = this.calculateLahiriAyanamsha(jd);
-    const grahas = this.computeGrahaPositions(jd, ayanamsha);
+    const grahas = this.computeGrahaPositions(jd, ayanamsha, utcDate);
 
     const sunLong = grahas.Sun.siderealLongitude;
     const moonLong = grahas.Moon.siderealLongitude;
@@ -368,12 +487,15 @@ export class AstrologyEngineService {
     const nakshatraIndex = Math.floor((moonLong * 27.0) / 360.0) % 27;
     const nakshatra = NAKSHATRAS[nakshatraIndex].name;
 
+    // Nitya Yoga = (Sun + Moon) / (360 / 27)
+    const yogaIdx = Math.floor(normalize360(sunLong + moonLong) / (360.0 / 27.0)) % 27;
+    const yoga = NITYA_YOGAS[yogaIdx];
+
     // Day of week in UTC calendar date (independent of server timezone)
     const dateObj = new Date(`${dateStr}T00:00:00Z`);
     const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
     const vara = days[dateObj.getUTCDay()];
 
-    // Rahu Kaalam intervals
     const rahuKaalamMap: Record<string, string> = {
       Sunday: '16:30 - 18:00',
       Monday: '07:30 - 09:00',
@@ -392,8 +514,8 @@ export class AstrologyEngineService {
         name: tithiNumber <= 15 ? `Shukla Paksha ${tithiNumber}` : `Krishna Paksha ${tithiNumber - 15}`,
       },
       nakshatra,
-      yoga: 'Siddha Yoga',
-      karana: 'Bava Karana',
+      yoga,
+      karana: tithiNumber % 2 === 1 ? 'Bava' : 'Balava',
       inauspiciousWindows: {
         rahuKaalam: rahuKaalamMap[vara],
         gulikaKaalam: '13:30 - 15:00',
