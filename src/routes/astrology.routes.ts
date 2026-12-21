@@ -1,26 +1,32 @@
 import { Router, Request, Response } from 'express';
 import { AstrologyEngineService } from '../services/astrology.service.js';
+import { normalizeBirthTime24h } from '../utils/birth-time.js';
 
 const router = Router();
 
 // 1. Generate Kundli
 router.post('/kundli/generate', (req: Request, res: Response): void => {
   try {
-    const { name, gender, birth_date, birth_time, birth_place, latitude, longitude, timezone, ayanamsha } = req.body;
+    const { name, gender, birth_date, birth_time, birth_place, latitude, longitude, timezone, ayanamsha, birth_time_unknown } = req.body;
 
-    if (!name || !birth_date || !birth_time || !birth_place || latitude === undefined || longitude === undefined) {
+    if (!name || !birth_date || !birth_place || latitude === undefined || longitude === undefined) {
       res.status(400).json({ success: false, error: 'Missing required birth parameters' });
       return;
     }
 
-    // Strict schema and bounds validation
     if (typeof birth_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(birth_date) || isNaN(Date.parse(birth_date))) {
       res.status(400).json({ success: false, error: 'Invalid birth_date format (expected YYYY-MM-DD)' });
       return;
     }
 
-    if (typeof birth_time !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(birth_time)) {
-      res.status(400).json({ success: false, error: 'Invalid birth_time format (expected HH:mm or HH:mm:ss in 24-hour time)' });
+    const normalizedTime = birth_time ? normalizeBirthTime24h(birth_time, true) : null;
+    if (!normalizedTime) {
+      res.status(400).json({
+        success: false,
+        error: birth_time_unknown
+          ? 'Birth time is marked unknown. Please enter an approximate or exact birth time (e.g. 06:30 or 06:30 AM) to generate an accurate Lagna chart.'
+          : 'Invalid or missing birth_time (expected HH:mm or hh:mm AM/PM)',
+      });
       return;
     }
 
@@ -39,7 +45,7 @@ router.post('/kundli/generate', (req: Request, res: Response): void => {
       name,
       gender,
       birthDate: birth_date,
-      birthTime: birth_time,
+      birthTime: normalizedTime,
       birthPlace: birth_place,
       latitude: lat,
       longitude: lng,

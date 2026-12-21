@@ -21,6 +21,8 @@ router.post('/:id/recording', authenticate, validateUuidParam('id'), CallsContro
 router.get('/:id/recording', authenticate, validateUuidParam('id'), CallsController.getRecording);
 router.get('/history', authenticate, validatePagination, ConsultationsController.listUserHistory);
 router.get('/:id/kundli', authenticate, validateUuidParam('id'), ConsultationsController.getCustomerKundli);
+router.post('/:id/kundli', authenticate, validateUuidParam('id'), ConsultationsController.saveCustomerKundliBirthDetails);
+router.post('/:id/kundli/birth-details', authenticate, validateUuidParam('id'), ConsultationsController.saveCustomerKundliBirthDetails);
 router.get('/:id', authenticate, validateUuidParam('id'), ConsultationsController.getById);
 
 export default router;

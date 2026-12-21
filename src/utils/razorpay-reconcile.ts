@@ -52,6 +52,16 @@ export async function autoRefundIfCapturedAtGateway(params: {
        WHERE id = $2 AND status != 'paid'`,
       [gatewayPaymentId || null, paymentRow.id]
     );
+    await queryPostgres(
+      `UPDATE payment_attempts
+       SET status = 'failed',
+           error_code = COALESCE($1, error_code, 'PAYMENT_FAILED'),
+           error_description = COALESCE($2, error_description, $3),
+           gateway_payment_id = COALESCE($4, gateway_payment_id),
+           updated_at = NOW()
+       WHERE payment_id = $5`,
+      [errorCode || null, errorDescription || null, reason, gatewayPaymentId || null, paymentRow.id]
+    ).catch(() => {});
     return { refunded: false, voidedAuthorization: false, gatewayStatus: 'failed' };
   }
 

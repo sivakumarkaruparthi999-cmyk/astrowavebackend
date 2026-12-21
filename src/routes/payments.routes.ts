@@ -11,6 +11,7 @@ import {
 
 const router = Router();
 
+router.get('/packages', PaymentsController.getPackages);
 router.post('/create-order', authenticate, validateBody(paymentOrderSchema), PaymentsController.createOrder);
 
 router.post('/verify', authenticate, validateBody(paymentVerifySchema), PaymentsController.verifyPayment);
@@ -19,6 +20,7 @@ router.post('/webhook', PaymentsController.webhook);
 router.post('/webhook/razorpay', PaymentsController.webhook);
 
 router.get('/history', authenticate, validatePagination, PaymentsController.getHistory);
+router.get('/receipt/:id', authenticate, PaymentsController.getReceipt);
 router.post(
   '/refund',
   authenticate,

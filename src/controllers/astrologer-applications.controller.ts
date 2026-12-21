@@ -4,6 +4,29 @@ import path from 'path';
 import { queryPostgres, queryPostgresSingle } from '../config/db.js';
 import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { StorageService } from '../services/storage.service.js';
+import {
+  encryptBankAccountNumber,
+  getLast4Digits,
+  maskBankAccountNumber,
+  maskSensitiveIdentifier,
+} from '../utils/bank-encryption.js';
+import { validateIfscWithRazorpay } from '../services/bank-verification.service.js';
+
+function sanitizeApplicationRow(row: any) {
+  if (!row) return row;
+  const maskedAcc = maskBankAccountNumber(row.account_number);
+  const { account_number, aadhaar_number, pan_number, upi_id, ...rest } = row;
+  return {
+    ...rest,
+    account_number_masked: maskedAcc,
+    account_number_last4: getLast4Digits(account_number),
+    aadhaar_masked: maskSensitiveIdentifier(aadhaar_number, 4),
+    pan_masked: maskSensitiveIdentifier(pan_number, 4),
+    upi_id_masked: upi_id ? maskSensitiveIdentifier(upi_id, 6) : null,
+    has_aadhaar: Boolean(aadhaar_number),
+    has_pan: Boolean(pan_number),
+  };
+}
 import { hashPassword, hashToken, signAccessToken, signRefreshToken } from '../auth/jwt.js';
 import { getSocketServer } from '../websocket/socket.server.js';
 
@@ -412,10 +435,35 @@ export class AstrologerApplicationsController {
             `UPDATE payout_accounts SET is_primary = false WHERE provider_id = $1`,
             [userId]
           );
+          const ifscCheck = await validateIfscWithRazorpay(cleanIfsc).catch(() => ({
+            valid: false,
+            bankName: undefined,
+            error: 'IFSC validation deferred',
+          }));
+          const maskedAcc = maskBankAccountNumber(cleanAccountNumber);
+          const last4 = getLast4Digits(cleanAccountNumber);
+          const encryptedAcc = encryptBankAccountNumber(cleanAccountNumber);
           await queryPostgres(
-            `INSERT INTO payout_accounts (provider_id, account_type, account_holder_name, bank_name, account_number, ifsc_code, upi_id, is_primary, is_verified)
-             VALUES ($1, 'bank_account', $2, $3, $4, $5, $6, true, false)`,
-            [userId, cleanHolderName, cleanBankName, cleanAccountNumber, cleanIfsc, cleanUpi]
+            `INSERT INTO payout_accounts (
+               provider_id, account_type, account_holder_name, bank_name,
+               account_number, account_number_encrypted, account_number_masked, account_number_last4,
+               ifsc_code, upi_id, is_primary, is_verified,
+               verification_status, verification_provider, failure_reason, last_verification_attempt_at
+             )
+             VALUES ($1, 'bank_account', $2, $3, $4, $5, $6, $7, $8, $9, true, false, $10, 'razorpay_ifsc', $11, NOW())`,
+            [
+              userId,
+              cleanHolderName,
+              ifscCheck.bankName || cleanBankName,
+              maskedAcc,
+              encryptedAcc,
+              maskedAcc,
+              last4,
+              cleanIfsc,
+              cleanUpi,
+              ifscCheck.valid ? 'verification_pending' : 'verification_failed',
+              ifscCheck.valid ? null : (ifscCheck.error || 'IFSC verification failed'),
+            ]
           );
         } catch (syncErr) {
           console.warn('[AstrologerApplications.submitApplication] Notice syncing payout/docs:', syncErr);
@@ -636,7 +684,7 @@ export class AstrologerApplicationsController {
 
       res.status(200).json({
         success: true,
-        data: rows || [],
+        data: (rows || []).map(sanitizeApplicationRow),
         counts: {
           all: Number(counts.total_count || 0),
           pending: Number(counts.pending_count || 0),
@@ -693,7 +741,7 @@ export class AstrologerApplicationsController {
       res.status(200).json({
         success: true,
         data: {
-          ...app,
+          ...sanitizeApplicationRow(app),
           history: history || [],
         },
       });

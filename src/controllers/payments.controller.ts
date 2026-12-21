@@ -1,8 +1,19 @@
 import { Request, Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { PaymentsService } from '../services/payments.service.js';
+import { RECHARGE_PACKAGES } from '../services/recharge-packages.js';
+import { WALLET_RECHARGE_GST_PERCENT } from '../utils/gst.js';
 
 export class PaymentsController {
+  static async getPackages(_req: Request, res: Response): Promise<void> {
+    res.status(200).json({
+      success: true,
+      gstRatePercent: WALLET_RECHARGE_GST_PERCENT,
+      pricingConvention: 'tax_exclusive_base',
+      data: RECHARGE_PACKAGES,
+    });
+  }
+
   static async createOrder(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const userId = req.user?.userId;
@@ -10,11 +21,14 @@ export class PaymentsController {
         res.status(401).json({ success: false, error: 'Unauthorized' });
         return;
       }
-      const { amount, currency = 'INR', purpose, consultationId, couponCode, idempotencyKey, description } = req.body;
+      const { amount, packageId, muhuratOrderId, taxInclusive, currency = 'INR', purpose, consultationId, couponCode, idempotencyKey, description } = req.body;
 
       const order = await PaymentsService.createOrder({
         userId,
         amount,
+        packageId,
+        muhuratOrderId,
+        taxInclusive,
         currency,
         purpose,
         consultationId,
@@ -88,6 +102,26 @@ export class PaymentsController {
       res.status(200).json({ success: true, data: history });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async getReceipt(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.userId;
+      if (!userId) {
+        res.status(401).json({ success: false, error: 'Unauthorized' });
+        return;
+      }
+      const { id } = req.params;
+      const receipt = await PaymentsService.getReceipt(id, userId, req.user?.role);
+      if (!receipt) {
+        res.status(404).json({ success: false, error: 'Payment receipt not found' });
+        return;
+      }
+      res.status(200).json({ success: true, data: receipt });
+    } catch (err) {
+      const msg = (err as Error).message;
+      res.status(msg.includes('Forbidden') ? 403 : 500).json({ success: false, error: msg });
     }
   }
 

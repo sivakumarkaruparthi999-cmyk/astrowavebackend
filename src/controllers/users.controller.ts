@@ -5,12 +5,64 @@ import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { AstrologyEngineService } from '../services/astrology.service.js';
 import { WalletService } from '../services/wallet.service.js';
 import { StorageService } from '../services/storage.service.js';
+import { formatPgDateIso, normalizeBirthTime24h } from '../utils/birth-time.js';
 
 export class UsersController {
   static async updateProfile(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const userId = req.user?.userId;
-      const { fullName, avatarUrl, avatar_url, profilePhoto, dateOfBirth, timeOfBirth, placeOfBirth, gender, latitude, longitude, bio } = req.body;
+      const {
+        fullName,
+        avatarUrl,
+        avatar_url,
+        profilePhoto,
+        dateOfBirth,
+        timeOfBirth,
+        birthTimeUnknown,
+        timezone,
+        placeOfBirth,
+        gender,
+        latitude,
+        longitude,
+        bio,
+      } = req.body;
+
+      let normalizedDob: string | null | undefined = undefined;
+      if (dateOfBirth !== undefined) {
+        if (dateOfBirth === null || String(dateOfBirth).trim() === '') {
+          normalizedDob = null;
+        } else {
+          const cleanDob = formatPgDateIso(dateOfBirth);
+          if (!cleanDob || isNaN(Date.parse(cleanDob))) {
+            res.status(400).json({ success: false, error: 'Invalid dateOfBirth format (expected YYYY-MM-DD)' });
+            return;
+          }
+          normalizedDob = cleanDob;
+        }
+      }
+
+      let normalizedTob: string | null | undefined = undefined;
+      let resolvedBirthTimeUnknown: boolean | undefined =
+        typeof birthTimeUnknown === 'boolean' ? birthTimeUnknown : undefined;
+
+      if (resolvedBirthTimeUnknown === true) {
+        normalizedTob = null;
+      } else if (timeOfBirth !== undefined) {
+        if (timeOfBirth === null || String(timeOfBirth).trim() === '') {
+          normalizedTob = null;
+        } else {
+          const parsedTime = normalizeBirthTime24h(timeOfBirth, true);
+          if (!parsedTime) {
+            res.status(400).json({
+              success: false,
+              error: 'Invalid timeOfBirth format (expected HH:mm or hh:mm AM/PM)',
+            });
+            return;
+          }
+          normalizedTob = parsedTime;
+          resolvedBirthTimeUnknown = false;
+        }
+      }
 
       let resolvedAvatar = avatarUrl || avatar_url || profilePhoto;
       if (resolvedAvatar && typeof resolvedAvatar === 'string' && resolvedAvatar.startsWith('data:image/')) {
@@ -24,20 +76,40 @@ export class UsersController {
       }
 
       await queryPostgres(
-        `INSERT INTO profiles (id, full_name, avatar_url, date_of_birth, time_of_birth, place_of_birth, gender, latitude, longitude, bio, updated_at)
-         VALUES ($10, $1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+        `INSERT INTO profiles (
+           id, full_name, avatar_url, date_of_birth, time_of_birth, birth_time_unknown, timezone,
+           place_of_birth, gender, latitude, longitude, bio, updated_at
+         )
+         VALUES ($12, $1, $2, $3, $4, COALESCE($5, false), COALESCE($6, 'Asia/Kolkata'), $7, $8, $9, $10, $11, NOW())
          ON CONFLICT (id) DO UPDATE SET
            full_name = COALESCE(EXCLUDED.full_name, profiles.full_name),
            avatar_url = COALESCE(EXCLUDED.avatar_url, profiles.avatar_url),
-           date_of_birth = COALESCE(EXCLUDED.date_of_birth, profiles.date_of_birth),
-           time_of_birth = COALESCE(EXCLUDED.time_of_birth, profiles.time_of_birth),
+           date_of_birth = CASE WHEN $13::boolean THEN EXCLUDED.date_of_birth ELSE profiles.date_of_birth END,
+           time_of_birth = CASE WHEN $14::boolean THEN EXCLUDED.time_of_birth ELSE profiles.time_of_birth END,
+           birth_time_unknown = COALESCE($5, profiles.birth_time_unknown),
+           timezone = COALESCE($6, profiles.timezone),
            place_of_birth = COALESCE(EXCLUDED.place_of_birth, profiles.place_of_birth),
            gender = COALESCE(EXCLUDED.gender, profiles.gender),
            latitude = COALESCE(EXCLUDED.latitude, profiles.latitude),
            longitude = COALESCE(EXCLUDED.longitude, profiles.longitude),
            bio = COALESCE(EXCLUDED.bio, profiles.bio),
            updated_at = NOW()`,
-        [fullName, resolvedAvatar, dateOfBirth, timeOfBirth, placeOfBirth, gender, latitude, longitude, bio, userId]
+        [
+          fullName ?? null,
+          resolvedAvatar ?? null,
+          normalizedDob ?? null,
+          normalizedTob ?? null,
+          resolvedBirthTimeUnknown ?? null,
+          timezone ? String(timezone).trim() : null,
+          placeOfBirth !== undefined ? (placeOfBirth ? String(placeOfBirth).trim() : null) : null,
+          gender ?? null,
+          latitude ?? null,
+          longitude ?? null,
+          bio ?? null,
+          userId,
+          normalizedDob !== undefined,
+          normalizedTob !== undefined || resolvedBirthTimeUnknown === true,
+        ]
       );
 
       // If this user is an astrologer, sync the photo with astrologer_applications
@@ -91,21 +163,21 @@ export class UsersController {
   static async saveKundli(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const userId = req.user?.userId;
-      const { name, gender, birthDate, birthTime, birthPlace, latitude, longitude, timezone = 'Asia/Kolkata', ayanamsha = 'LAHIRI' } = req.body;
+      const { name, gender, birthDate, birthTime, birthTimeUnknown = false, birthPlace, latitude, longitude, timezone = 'Asia/Kolkata', ayanamsha = 'LAHIRI' } = req.body;
 
-      if (!name || !birthDate || !birthTime || !birthPlace || latitude === undefined || longitude === undefined) {
+      if (!name || !birthDate || !birthPlace || latitude === undefined || longitude === undefined) {
         res.status(400).json({ success: false, error: 'Missing required birth details' });
         return;
       }
 
-      // Strict schema and bounds validation
       if (typeof birthDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(birthDate) || isNaN(Date.parse(birthDate))) {
         res.status(400).json({ success: false, error: 'Invalid birthDate format (expected YYYY-MM-DD)' });
         return;
       }
 
-      if (typeof birthTime !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(birthTime)) {
-        res.status(400).json({ success: false, error: 'Invalid birthTime format (expected HH:mm or HH:mm:ss in 24-hour time)' });
+      const normalizedBirthTime = birthTime ? normalizeBirthTime24h(birthTime, true) : null;
+      if (!birthTimeUnknown && !normalizedBirthTime) {
+        res.status(400).json({ success: false, error: 'Invalid or missing birthTime (expected HH:mm or hh:mm AM/PM)' });
         return;
       }
 
@@ -120,24 +192,38 @@ export class UsersController {
         return;
       }
 
-      // Generate deterministic chart data
-      const chartData = AstrologyEngineService.generateKundli({
-        name,
-        gender,
-        birthDate,
-        birthTime,
-        birthPlace,
-        latitude: lat,
-        longitude: lng,
-        timezone,
-        ayanamsha,
-      });
+      const chartData = normalizedBirthTime
+        ? AstrologyEngineService.generateKundli({
+            name,
+            gender,
+            birthDate,
+            birthTime: normalizedBirthTime,
+            birthPlace,
+            latitude: lat,
+            longitude: lng,
+            timezone,
+            ayanamsha,
+          })
+        : null;
 
       const saved = await queryPostgresSingle(
-        `INSERT INTO user_kundli_profiles (user_id, name, gender, birth_date, birth_time, birth_place, latitude, longitude, timezone, ayanamsha, chart_data)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        `INSERT INTO user_kundli_profiles (user_id, name, gender, birth_date, birth_time, birth_time_unknown, birth_place, latitude, longitude, timezone, ayanamsha, chart_data)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          RETURNING *`,
-        [userId, name, gender, birthDate, birthTime, birthPlace, latitude, longitude, timezone, ayanamsha, JSON.stringify(chartData)]
+        [
+          userId,
+          name,
+          gender || null,
+          birthDate,
+          normalizedBirthTime,
+          Boolean(birthTimeUnknown || !normalizedBirthTime),
+          birthPlace,
+          lat,
+          lng,
+          timezone,
+          ayanamsha,
+          chartData ? JSON.stringify(chartData) : null,
+        ]
       );
 
       res.status(201).json({ success: true, message: 'Kundli saved successfully', data: saved });

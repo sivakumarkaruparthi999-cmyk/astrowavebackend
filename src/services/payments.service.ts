@@ -13,8 +13,10 @@ import {
   formatWalletCreditDescription,
   isWalletRechargePurpose,
   recordWalletRechargeInvoice,
+  recordWalletRechargeInvoiceWithClient,
   WALLET_RECHARGE_GST_PERCENT,
 } from '../utils/gst.js';
+import { resolveWalletRechargePricing } from './recharge-packages.js';
 import {
   autoRefundIfCapturedAtGateway,
   ensureGatewayPaymentCapturedIfAuthorized,
@@ -51,7 +53,10 @@ function parseRazorpayError(err: any): string {
 
 export interface CreateOrderParams {
   userId: string;
-  amount: number;
+  amount?: number;
+  packageId?: string;
+  muhuratOrderId?: string;
+  taxInclusive?: boolean;
   currency?: string;
   purpose?: string;
   consultationId?: string;
@@ -86,6 +91,9 @@ export class PaymentsService {
     const {
       userId,
       amount,
+      packageId,
+      muhuratOrderId,
+      taxInclusive = false,
       currency = 'INR',
       purpose = 'wallet_topup',
       consultationId,
@@ -125,10 +133,29 @@ export class PaymentsService {
     let authoritativeAmount: number;
     let baseAmountForRecord: number;
     let gstAmountForRecord = 0;
+    let resolvedPackageId: string | null = null;
     const isRecharge = isWalletRechargePurpose(purpose);
 
     // Authoritative amount calculation based on business intent
-    if (purpose === 'consultation' && consultationId) {
+    if (purpose === 'muhurat_booking' && muhuratOrderId) {
+      const mOrder = await queryPostgresSingle(
+        `SELECT mo.*, ms.fixed_price AS service_fixed_price
+         FROM muhurat_orders mo
+         LEFT JOIN muhurat_services ms ON ms.id = mo.service_id OR ms.slug = mo.event_type
+         WHERE mo.id = $1 AND mo.user_id = $2`,
+        [muhuratOrderId, userId]
+      );
+      if (!mOrder) {
+        throw new Error('Muhurat booking order not found or unauthorized');
+      }
+      const fixedPrice = Number(mOrder.service_fixed_price ?? mOrder.amount);
+      if (!Number.isFinite(fixedPrice) || fixedPrice <= 0) {
+        throw new Error('Invalid authoritative Muhurat service price');
+      }
+      authoritativeAmount = fixedPrice;
+      baseAmountForRecord = fixedPrice;
+      gstAmountForRecord = 0;
+    } else if (purpose === 'consultation' && consultationId) {
       // Calculate amount authoritatively from consultation/astrologer record in PostgreSQL
       const consultation = await queryPostgresSingle(
         `SELECT c.*, a.hourly_rate, a.per_minute_rate
@@ -146,8 +173,33 @@ export class PaymentsService {
         ? Math.round(((durationSeconds / 60) * ratePerMinute) * 100) / 100
         : 0;
       baseAmountForRecord = authoritativeAmount;
+    } else if (isRecharge) {
+      if (packageId) {
+        const resolved = resolveWalletRechargePricing({ packageId });
+        resolvedPackageId = resolved.packageId;
+        baseAmountForRecord = resolved.baseAmount;
+        gstAmountForRecord = resolved.gstAmount;
+        authoritativeAmount = resolved.totalAmount;
+      } else {
+        if (amount === undefined || amount === null || typeof amount !== 'number' || isNaN(amount)) {
+          throw new Error('Valid numeric amount is required');
+        }
+        if (amount <= 0) {
+          throw new Error('Amount must be greater than zero');
+        }
+        if (amount < 1) {
+          throw new Error('Minimum recharge amount is ₹1');
+        }
+        if (amount > 100000) {
+          throw new Error('Recharge amount exceeds maximum limit of ₹100,000');
+        }
+        const resolved = resolveWalletRechargePricing({ amountInr: amount, taxInclusive });
+        resolvedPackageId = resolved.packageId;
+        baseAmountForRecord = resolved.baseAmount;
+        gstAmountForRecord = resolved.gstAmount;
+        authoritativeAmount = resolved.totalAmount;
+      }
     } else {
-      // Wallet top-up validation
       if (amount === undefined || amount === null || typeof amount !== 'number' || isNaN(amount)) {
         throw new Error('Valid numeric amount is required');
       }
@@ -164,7 +216,7 @@ export class PaymentsService {
       authoritativeAmount = baseAmountForRecord;
     }
 
-    // Apply coupon discount if provided
+    // Apply coupon discount if provided (recompute single GST afterward if recharge)
     if (couponCode) {
       const coupon = await queryPostgresSingle(
         'SELECT * FROM coupons WHERE code = $1 AND is_active = true AND valid_from <= NOW() AND valid_until >= NOW()',
@@ -173,24 +225,23 @@ export class PaymentsService {
       if (coupon) {
         let discount = 0;
         if (coupon.discount_type === 'percentage') {
-          discount = (authoritativeAmount * Number(coupon.discount_value)) / 100.0;
+          discount = (baseAmountForRecord * Number(coupon.discount_value)) / 100.0;
           if (coupon.max_discount_amount) {
             discount = Math.min(discount, Number(coupon.max_discount_amount));
           }
         } else {
           discount = Number(coupon.discount_value);
         }
-        authoritativeAmount = Math.max(1, Math.round((authoritativeAmount - discount) * 100) / 100);
-        baseAmountForRecord = authoritativeAmount;
+        baseAmountForRecord = Math.max(1, Math.round((baseAmountForRecord - discount) * 100) / 100);
+        if (isRecharge) {
+          const breakdown = calculateWalletRechargeBreakdown(baseAmountForRecord);
+          baseAmountForRecord = breakdown.baseAmount;
+          gstAmountForRecord = breakdown.gstAmount;
+          authoritativeAmount = breakdown.totalAmount;
+        } else {
+          authoritativeAmount = baseAmountForRecord;
+        }
       }
-    }
-
-    // Automatically add 18% GST on wallet recharge
-    if (isRecharge) {
-      const breakdown = calculateWalletRechargeBreakdown(baseAmountForRecord);
-      baseAmountForRecord = breakdown.baseAmount;
-      gstAmountForRecord = breakdown.gstAmount;
-      authoritativeAmount = breakdown.totalAmount;
     }
 
     // Convert INR to paise for Razorpay API (e.g. ₹500 = 50000 paise)
@@ -248,17 +299,19 @@ export class PaymentsService {
       }
     }
 
-    // Persist payment order record in PostgreSQL
     const defaultDesc = isRecharge
       ? `Wallet Recharge ₹${baseAmountForRecord.toFixed(2)} + 18% GST ₹${gstAmountForRecord.toFixed(2)}`
+      : purpose === 'muhurat_booking'
+      ? `Muhurat Service Booking (${muhuratOrderId})`
       : 'Consultation Payment';
 
     const payment = await queryPostgresSingle(
       `INSERT INTO payments (
         user_id, order_id, amount, base_amount, gst_amount, purpose,
+        package_id, muhurat_order_id, tax_inclusive,
         currency, status, gateway, idempotency_key, description
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', 'razorpay', $8, $9)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', 'razorpay', $11, $12)
       RETURNING *`,
       [
         userId,
@@ -267,11 +320,23 @@ export class PaymentsService {
         baseAmountForRecord,
         gstAmountForRecord,
         purpose,
+        resolvedPackageId,
+        muhuratOrderId || null,
+        Boolean(taxInclusive),
         upperCurrency,
         idempotencyKey || null,
         description || defaultDesc,
       ]
     );
+
+    if (purpose === 'muhurat_booking' && muhuratOrderId) {
+      await queryPostgres(
+        `UPDATE muhurat_orders
+         SET payment_id = $1, razorpay_order_id = $2, updated_at = NOW()
+         WHERE id = $3 AND user_id = $4`,
+        [payment.id, rzpOrderId, muhuratOrderId, userId]
+      ).catch(() => {});
+    }
 
     // Record initial attempt in payment_attempts table
     await queryPostgres(
@@ -284,6 +349,8 @@ export class PaymentsService {
       paymentId: payment.id,
       orderId: payment.order_id,
       razorpayOrderId: payment.order_id,
+      packageId: resolvedPackageId,
+      muhuratOrderId: muhuratOrderId || null,
       amount: Number(payment.amount),
       baseAmount: Number(payment.base_amount ?? payment.amount),
       gstAmount: Number(payment.gst_amount ?? 0),
@@ -394,32 +461,41 @@ export class PaymentsService {
       });
     }
 
-    // Transactional update of payment record with atomic state check
+    // Single atomic transaction: lock payment row, mark paid, credit wallet OR confirm Muhurat order, and record invoice
+    const totalPaidAmount = Number(payment.amount);
+    const creditAmount = Number(payment.base_amount ?? totalPaidAmount);
+    const gstAmount = Number(payment.gst_amount ?? 0);
+    const paymentPurpose = String(payment.purpose || 'wallet_topup').trim().toLowerCase();
+    let newBalance = 0;
+
     const client = await pgPool.connect();
     try {
       await client.query('BEGIN');
 
-      const updateRes = await client.query(
-        `UPDATE payments
-         SET payment_id = $1, signature = $2,
-             status = 'paid', gateway_status = 'captured', updated_at = NOW()
-         WHERE id = $3 AND status != 'paid'
-         RETURNING id`,
-        [finalPaymentId, signature, payment.id]
+      const lockedRes = await client.query(
+        'SELECT * FROM payments WHERE id = $1 FOR UPDATE',
+        [payment.id]
       );
-
-      if (updateRes.rows.length === 0) {
-        // A concurrent request already settled this payment
+      const lockedPayment = lockedRes.rows[0];
+      if (!lockedPayment || lockedPayment.status === 'paid') {
         await client.query('COMMIT');
         const wallet = await queryPostgresSingle('SELECT balance FROM wallets WHERE user_id = $1', [userId]);
         return {
           orderId: authoritativeOrderId,
-          paymentId: payment.payment_id || finalPaymentId,
+          paymentId: lockedPayment?.payment_id || finalPaymentId,
           amount: Number(payment.amount),
           newBalance: wallet ? Number(wallet.balance) : 0,
           alreadyPaid: true,
         };
       }
+
+      await client.query(
+        `UPDATE payments
+         SET payment_id = $1, signature = $2,
+             status = 'paid', gateway_status = 'captured', updated_at = NOW()
+         WHERE id = $3`,
+        [finalPaymentId, signature, payment.id]
+      );
 
       await client.query(
         `UPDATE payment_attempts
@@ -428,36 +504,60 @@ export class PaymentsService {
         [finalPaymentId, payment.id]
       );
 
+      if (paymentPurpose === 'muhurat_booking' && lockedPayment.muhurat_order_id) {
+        await client.query(
+          `UPDATE muhurat_orders
+           SET payment_status = 'paid',
+               status = 'confirmed',
+               payment_id = $1,
+               razorpay_order_id = $2,
+               razorpay_payment_id = $3,
+               paid_at = NOW(),
+               updated_at = NOW()
+           WHERE id = $4`,
+          [payment.id, authoritativeOrderId, finalPaymentId, lockedPayment.muhurat_order_id]
+        );
+        const w = await client.query('SELECT balance FROM wallets WHERE user_id = $1', [userId]);
+        newBalance = w.rows[0] ? Number(w.rows[0].balance) : 0;
+        await recordWalletRechargeInvoiceWithClient(client, {
+          paymentId: payment.id,
+          userId,
+          baseAmount: totalPaidAmount,
+          gstAmount: 0,
+          totalAmount: totalPaidAmount,
+          currency: payment.currency || 'INR',
+          referenceType: 'muhurat',
+        });
+      } else {
+        const creditResult = await WalletService.creditWalletWithClient(
+          client,
+          userId,
+          creditAmount,
+          'wallet_recharge',
+          payment.id,
+          formatWalletCreditDescription(creditAmount, gstAmount, totalPaidAmount, finalPaymentId)
+        );
+        newBalance = creditResult.balance;
+
+        if (gstAmount > 0 || isWalletRechargePurpose(paymentPurpose)) {
+          await recordWalletRechargeInvoiceWithClient(client, {
+            paymentId: payment.id,
+            userId,
+            baseAmount: creditAmount,
+            gstAmount,
+            totalAmount: totalPaidAmount,
+            currency: payment.currency || 'INR',
+            referenceType: 'recharge',
+          });
+        }
+      }
+
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
-    }
-
-    // Credit user wallet atomically with base recharge amount (excluding GST)
-    const totalPaidAmount = Number(payment.amount);
-    const creditAmount = Number(payment.base_amount ?? totalPaidAmount);
-    const gstAmount = Number(payment.gst_amount ?? 0);
-
-    const creditResult = await WalletService.creditWallet(
-      userId,
-      creditAmount,
-      'wallet_recharge',
-      payment.id,
-      formatWalletCreditDescription(creditAmount, gstAmount, totalPaidAmount, finalPaymentId)
-    );
-
-    if (gstAmount > 0) {
-      await recordWalletRechargeInvoice({
-        paymentId: payment.id,
-        userId,
-        baseAmount: creditAmount,
-        gstAmount,
-        totalAmount: totalPaidAmount,
-        currency: payment.currency || 'INR',
-      });
     }
 
     // Record audit log entry
@@ -473,16 +573,17 @@ export class PaymentsService {
           amount: totalPaidAmount,
           baseAmount: creditAmount,
           gstAmount,
+          purpose: paymentPurpose,
           status: 'paid',
         }),
       ]
-    );
+    ).catch(() => {});
 
     return {
       orderId: authoritativeOrderId,
       paymentId: finalPaymentId,
       amount: totalPaidAmount,
-      newBalance: creditResult.balance,
+      newBalance,
       alreadyPaid: false,
     };
   }
@@ -510,13 +611,17 @@ export class PaymentsService {
     });
 
     if (!isValid) {
-      // Check test-mode fallback for automated testing
-      const testExpected = crypto
-        .createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET || 'whsec_test_secret_for_razorpay')
-        .update(typeof rawBody === 'string' ? rawBody : rawBody.toString('utf8'))
-        .digest('hex');
+      // Check test-mode fallback ONLY when NODE_ENV === 'test'
+      if (process.env.NODE_ENV === 'test') {
+        const testExpected = crypto
+          .createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET || 'whsec_test_secret_for_razorpay')
+          .update(typeof rawBody === 'string' ? rawBody : rawBody.toString('utf8'))
+          .digest('hex');
 
-      if (signature !== testExpected) {
+        if (signature !== testExpected) {
+          throw new Error('Invalid webhook signature');
+        }
+      } else {
         throw new Error('Invalid webhook signature');
       }
     }
@@ -753,14 +858,18 @@ export class PaymentsService {
    * Get payments history with authorization isolation.
    */
   static async getPaymentHistory(userId: string, role?: string, limit = 50, offset = 0): Promise<any[]> {
-    let sql = 'SELECT * FROM payments';
+    let sql = `
+      SELECT p.*, inv.invoice_number
+      FROM payments p
+      LEFT JOIN invoices inv ON inv.reference_id = p.id AND inv.reference_type IN ('recharge', 'muhurat')
+    `;
     const params: any[] = [];
 
-    if (role !== 'admin' && role !== 'super_admin') {
-      sql += ' WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3';
+    if (!['admin', 'super_admin', 'finance'].includes(role || '')) {
+      sql += ' WHERE p.user_id = $1 ORDER BY p.created_at DESC LIMIT $2 OFFSET $3';
       params.push(userId, limit, offset);
     } else {
-      sql += ' ORDER BY created_at DESC LIMIT $1 OFFSET $2';
+      sql += ' ORDER BY p.created_at DESC LIMIT $1 OFFSET $2';
       params.push(limit, offset);
     }
 
@@ -773,6 +882,13 @@ export class PaymentsService {
       paymentId: r.payment_id,
       razorpayPaymentId: r.payment_id,
       amount: Number(r.amount),
+      baseAmount: Number(r.base_amount ?? r.amount),
+      gstAmount: Number(r.gst_amount ?? 0),
+      gstRatePercent: Number(r.gst_amount || 0) > 0 ? WALLET_RECHARGE_GST_PERCENT : 0,
+      purpose: r.purpose || 'wallet_topup',
+      packageId: r.package_id || null,
+      muhuratOrderId: r.muhurat_order_id || null,
+      invoiceNumber: r.invoice_number || null,
       currency: r.currency,
       status: r.status,
       gateway: r.gateway,
@@ -780,5 +896,54 @@ export class PaymentsService {
       description: r.description,
       createdAt: r.created_at,
     }));
+  }
+
+  static async getReceipt(paymentOrOrderId: string, userId: string, role?: string): Promise<any | null> {
+    const row = await queryPostgresSingle(
+      `SELECT p.*, inv.invoice_number, inv.subtotal AS invoice_subtotal, inv.tax_amount AS invoice_tax,
+              inv.total_amount AS invoice_total,
+              u.email AS customer_email, u.phone AS customer_phone, pr.full_name AS customer_name
+       FROM payments p
+       LEFT JOIN invoices inv ON inv.reference_id = p.id AND inv.reference_type IN ('recharge', 'muhurat')
+       LEFT JOIN users u ON u.id = p.user_id
+       LEFT JOIN profiles pr ON pr.id = p.user_id
+       WHERE p.id::text = $1 OR p.order_id = $1 OR p.payment_id = $1
+       LIMIT 1`,
+      [paymentOrOrderId]
+    );
+    if (!row) return null;
+
+    const isPrivileged = ['admin', 'super_admin', 'finance', 'support'].includes(role || '');
+    if (row.user_id !== userId && !isPrivileged) {
+      throw new Error('Forbidden: You do not have access to this receipt');
+    }
+
+    const totalAmount = Number(row.amount);
+    const baseAmount = Number(row.base_amount ?? totalAmount);
+    const gstAmount = Number(row.gst_amount ?? 0);
+
+    return {
+      id: row.id,
+      invoiceNumber:
+        row.invoice_number ||
+        `INV-RCH-${new Date(row.created_at).toISOString().slice(0, 10).replace(/-/g, '')}-${String(row.id).replace(/-/g, '').slice(0, 10).toUpperCase()}`,
+      orderId: row.order_id,
+      paymentId: row.payment_id,
+      purpose: row.purpose || 'wallet_topup',
+      packageId: row.package_id || null,
+      muhuratOrderId: row.muhurat_order_id || null,
+      baseAmount,
+      gstAmount,
+      gstRatePercent: gstAmount > 0 ? WALLET_RECHARGE_GST_PERCENT : 0,
+      totalAmount,
+      currency: row.currency || 'INR',
+      status: row.status,
+      gateway: row.gateway || 'razorpay',
+      description: row.description,
+      customerName: row.customer_name || 'Astrowave Customer',
+      customerEmail: row.customer_email || null,
+      customerPhone: row.customer_phone || null,
+      createdAt: row.created_at,
+    };
   }
 }

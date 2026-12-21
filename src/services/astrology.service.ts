@@ -3,6 +3,12 @@
 // Compliant with ASTROLOGY_ENGINE.md specification
 // ==============================================================================
 
+import {
+  formatBirthTime12hStrict,
+  normalizeBirthTime24h,
+  resolveTimezoneOffsetHours,
+} from '../utils/birth-time.js';
+
 export interface BirthDetails {
   name: string;
   gender?: string;
@@ -96,17 +102,22 @@ export class AstrologyEngineService {
     return 23.85709167 + (5029.0966 * t + 1.11113 * t * t) / 3600.0;
   }
 
-  // Calculate planetary nirayana positions & birth chart
+  // Calculate planetary nirayana positions & birth chart with exact birth time & timezone offset
   static generateKundli(params: BirthDetails) {
     const [year, month, day] = params.birthDate.split('-').map(Number);
-    const [hour, minute] = params.birthTime.split(':').map(Number);
-    const utcHours = hour + minute / 60.0 - 5.5; // default IST offset 5.5h
+    const normalizedTime = normalizeBirthTime24h(params.birthTime, true);
+    if (!normalizedTime) {
+      throw new Error('Valid birthTime is required for Kundli generation (cannot substitute missing time)');
+    }
+    const [hour, minute, second = 0] = normalizedTime.split(':').map(Number);
+    const tzOffsetHours = resolveTimezoneOffsetHours(params.timezone, params.birthDate, normalizedTime);
+    const utcHours = hour + minute / 60.0 + second / 3600.0 - tzOffsetHours;
     const hourFraction = utcHours / 24.0;
 
     const jd = this.calculateJulianDay(year, month, day, hourFraction);
     const ayanamsha = this.calculateLahiriAyanamsha(jd);
 
-    // Compute Lagna (Ascendant)
+    // Compute Lagna (Ascendant) using full 4-quadrant atan2
     const t = (jd - 2451545.0) / 36525.0;
     const gmst = normalize360(280.46061837 + 360.98564736629 * (jd - 2451545.0) + 0.000387933 * t * t);
     const lst = normalize360(gmst + params.longitude);
@@ -117,10 +128,9 @@ export class AstrologyEngineService {
     const epsRad = eps * rad;
     const latRad = params.latitude * rad;
 
-    const tanAsc = Math.cos(ramc) / (-Math.sin(ramc) * Math.cos(epsRad) - Math.tan(latRad) * Math.sin(epsRad));
-    let ascTropical = (Math.atan(tanAsc) * 180.0) / Math.PI;
-    if (Math.cos(ramc) < 0) ascTropical += 180.0;
-    ascTropical = normalize360(ascTropical);
+    const y = Math.cos(ramc);
+    const x = -(Math.sin(ramc) * Math.cos(epsRad) + Math.tan(latRad) * Math.sin(epsRad));
+    const ascTropical = normalize360((Math.atan2(y, x) * 180.0) / Math.PI);
 
     const lagnaSidereal = normalize360(ascTropical - ayanamsha);
     const lagnaRashiIdx = Math.floor(lagnaSidereal / 30.0) % 12;
@@ -152,11 +162,21 @@ export class AstrologyEngineService {
     const manglik = this.checkMangalDosha(grahas.Mars.siderealLongitude, lagnaSidereal, moonPos);
     const kaalSarp = this.checkKaalSarpDosha(grahas);
 
-    // Vimshottari Dasha
-    const dashas = this.calculateVimshottariDasha(moonPos, new Date(`${params.birthDate}T${params.birthTime}`));
+    // Vimshottari Dasha using exact UTC instant computed from JD (independent of server timezone)
+    const birthUtcMs = (jd - 2440587.5) * 86400000;
+    const dashas = this.calculateVimshottariDasha(moonPos, new Date(birthUtcMs));
 
     return {
-      engineVersion: 'ASTRO-VEDIC-v2.1.0',
+      engineVersion: 'ASTRO-VEDIC-v2.2.0',
+      birthInputMeta: {
+        birthDate: params.birthDate,
+        birthTime24: normalizedTime.slice(0, 5),
+        birthTime12: formatBirthTime12hStrict(normalizedTime),
+        timezone: params.timezone || 'Asia/Kolkata',
+        tzOffsetHours,
+        latitude: params.latitude,
+        longitude: params.longitude,
+      },
       ayanamshaSystem: params.ayanamsha || 'LAHIRI',
       ayanamshaValue: ayanamsha,
       lagna: {
@@ -348,10 +368,10 @@ export class AstrologyEngineService {
     const nakshatraIndex = Math.floor((moonLong * 27.0) / 360.0) % 27;
     const nakshatra = NAKSHATRAS[nakshatraIndex].name;
 
-    // Day of week
-    const dateObj = new Date(dateStr);
+    // Day of week in UTC calendar date (independent of server timezone)
+    const dateObj = new Date(`${dateStr}T00:00:00Z`);
     const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-    const vara = days[dateObj.getDay()];
+    const vara = days[dateObj.getUTCDay()];
 
     // Rahu Kaalam intervals
     const rahuKaalamMap: Record<string, string> = {

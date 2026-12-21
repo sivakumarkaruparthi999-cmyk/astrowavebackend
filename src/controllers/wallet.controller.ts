@@ -1,8 +1,19 @@
-import { Response } from 'express';
+import { Request, Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { WalletService } from '../services/wallet.service.js';
+import { RECHARGE_PACKAGES } from '../services/recharge-packages.js';
+import { WALLET_RECHARGE_GST_PERCENT } from '../utils/gst.js';
 
 export class WalletController {
+  static async getPackages(_req: Request, res: Response): Promise<void> {
+    res.status(200).json({
+      success: true,
+      gstRatePercent: WALLET_RECHARGE_GST_PERCENT,
+      pricingConvention: 'tax_exclusive_base',
+      data: RECHARGE_PACKAGES,
+    });
+  }
+
   static async getWallet(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const userId = req.user?.userId;

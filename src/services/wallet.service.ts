@@ -49,6 +49,69 @@ export class WalletService {
   }
 
   /**
+   * Atomic row-locked wallet credit executing inside an existing caller-managed PostgreSQL transaction.
+   */
+  static async creditWalletWithClient(
+    client: any,
+    userId: string,
+    amount: number,
+    referenceType: string,
+    referenceId?: string,
+    description?: string
+  ): Promise<{ balance: number; transactionId?: string }> {
+    if (amount <= 0) {
+      throw new Error('Credit amount must be positive');
+    }
+
+    await client.query(
+      `INSERT INTO wallets (user_id, balance, currency, updated_at)
+       VALUES ($1, 0, 'INR', NOW())
+       ON CONFLICT (user_id) DO NOTHING`,
+      [userId]
+    );
+    await client.query('SELECT balance FROM wallets WHERE user_id = $1 FOR UPDATE', [userId]);
+
+    if (referenceId) {
+      const existingTx = await client.query(
+        'SELECT * FROM wallet_transactions WHERE wallet_id = $1 AND reference_type = $2 AND reference_id = $3',
+        [userId, referenceType, referenceId]
+      );
+      if (existingTx.rows.length > 0) {
+        const w = await client.query('SELECT balance FROM wallets WHERE user_id = $1', [userId]);
+        return {
+          balance: Number(w.rows[0].balance),
+          transactionId: existingTx.rows[0].id,
+        };
+      }
+    }
+
+    const walletRes = await client.query(
+      `UPDATE wallets
+       SET balance = wallets.balance + $2,
+           updated_at = NOW()
+       WHERE user_id = $1
+       RETURNING balance`,
+      [userId, amount]
+    );
+
+    const newBalance = Number(walletRes.rows[0].balance);
+
+    const txRes = await client.query(
+      `INSERT INTO wallet_transactions (
+         wallet_id, amount, type, balance_after, reference_type, reference_id, description, created_at
+       ) VALUES ($1, $2, 'credit', $3, $4, $5, $6, NOW())
+       ON CONFLICT DO NOTHING
+       RETURNING id`,
+      [userId, amount, newBalance, referenceType, referenceId || null, description || `Credit ₹${amount.toFixed(2)}`]
+    );
+
+    return {
+      balance: newBalance,
+      transactionId: txRes.rows[0]?.id,
+    };
+  }
+
+  /**
    * Atomic row-locked wallet credit
    */
   static async creditWallet(
@@ -66,61 +129,18 @@ export class WalletService {
     const client = await pgPool.connect();
     try {
       await client.query('BEGIN');
-
-      // Ensure wallet row exists and acquire exclusive row lock to serialize concurrent operations
-      await client.query(
-        `INSERT INTO wallets (user_id, balance, currency, updated_at)
-         VALUES ($1, 0, 'INR', NOW())
-         ON CONFLICT (user_id) DO NOTHING`,
-        [userId]
+      const result = await WalletService.creditWalletWithClient(
+        client,
+        userId,
+        amount,
+        referenceType,
+        referenceId,
+        description
       );
-      await client.query('SELECT balance FROM wallets WHERE user_id = $1 FOR UPDATE', [userId]);
-
-      // Check idempotency under row lock
-      if (referenceId) {
-        const existingTx = await client.query(
-          'SELECT * FROM wallet_transactions WHERE wallet_id = $1 AND reference_type = $2 AND reference_id = $3',
-          [userId, referenceType, referenceId]
-        );
-        if (existingTx.rows.length > 0) {
-          const w = await client.query('SELECT balance FROM wallets WHERE user_id = $1', [userId]);
-          await client.query('COMMIT');
-          return {
-            balance: Number(w.rows[0].balance),
-            transactionId: existingTx.rows[0].id,
-          };
-        }
-      }
-
-      // Update wallet balance
-      const walletRes = await client.query(
-        `UPDATE wallets
-         SET balance = wallets.balance + $2,
-             updated_at = NOW()
-         WHERE user_id = $1
-         RETURNING balance`,
-        [userId, amount]
-      );
-
-      const newBalance = Number(walletRes.rows[0].balance);
-
-      // Record immutable ledger entry
-      const txRes = await client.query(
-        `INSERT INTO wallet_transactions (
-           wallet_id, amount, type, balance_after, reference_type, reference_id, description, created_at
-         ) VALUES ($1, $2, 'credit', $3, $4, $5, $6, NOW())
-         RETURNING id`,
-        [userId, amount, newBalance, referenceType, referenceId || null, description || `Credit ₹${amount.toFixed(2)}`]
-      );
-
       await client.query('COMMIT');
-      return {
-        balance: newBalance,
-        transactionId: txRes.rows[0]?.id,
-      };
+      return result;
     } catch (err: any) {
       await client.query('ROLLBACK').catch(() => {});
-      // If unique constraint caught concurrent duplicate insert, return existing transaction
       if (err?.code === '23505' && referenceId) {
         const existing = await queryPostgresSingle(
           'SELECT * FROM wallet_transactions WHERE wallet_id = $1 AND reference_type = $2 AND reference_id = $3',

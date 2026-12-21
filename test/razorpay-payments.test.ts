@@ -40,6 +40,7 @@ after(async () => {
   console.log('[RAZORPAY TEST:CLEANUP] Cleaning up test data...');
   if (testUser1Id && testUser2Id) {
     await queryPostgres('DELETE FROM audit_logs WHERE user_id IN ($1, $2)', [testUser1Id, testUser2Id]);
+    await queryPostgres('DELETE FROM invoices WHERE user_id IN ($1, $2)', [testUser1Id, testUser2Id]);
     await queryPostgres('DELETE FROM payment_attempts WHERE payment_id IN (SELECT id FROM payments WHERE user_id IN ($1, $2))', [testUser1Id, testUser2Id]);
     await queryPostgres('DELETE FROM refunds WHERE user_id IN ($1, $2)', [testUser1Id, testUser2Id]);
     await queryPostgres('DELETE FROM payments WHERE user_id IN ($1, $2)', [testUser1Id, testUser2Id]);
@@ -64,7 +65,9 @@ test('1. Razorpay Order Creation: Converts INR to paise and stores in PostgreSQL
 
   assert.ok(order.orderId);
   assert.ok(order.paymentId);
-  assert.equal(order.amount, 500);
+  assert.equal(order.baseAmount, 500);
+  assert.equal(order.gstAmount, 90);
+  assert.equal(order.amount, 590);
   assert.equal(order.currency, 'INR');
   assert.equal(order.status, 'pending');
   assert.equal(order.keyId, getRazorpayKeyId());
@@ -75,7 +78,9 @@ test('1. Razorpay Order Creation: Converts INR to paise and stores in PostgreSQL
   assert.equal(paymentRow.status, 'pending');
   assert.equal(paymentRow.gateway, 'razorpay');
   assert.equal(paymentRow.order_id, order.orderId);
-  assert.equal(Number(paymentRow.amount), 500);
+  assert.equal(Number(paymentRow.base_amount), 500);
+  assert.equal(Number(paymentRow.gst_amount), 90);
+  assert.equal(Number(paymentRow.amount), 590);
 
   // Verify initial attempt recorded
   const attemptRow = await queryPostgresSingle('SELECT * FROM payment_attempts WHERE payment_id = $1', [order.paymentId]);
@@ -189,7 +194,7 @@ test('5. Payment Signature Verification: Valid HMAC SHA256 marks paid and credit
   });
 
   assert.equal(verifyRes.alreadyPaid, false);
-  assert.equal(verifyRes.amount, 250);
+  assert.equal(verifyRes.amount, 295);
   assert.equal(verifyRes.paymentId, gatewayPaymentId);
   assert.ok(verifyRes.newBalance >= 250);
 
@@ -325,7 +330,7 @@ test('9. Webhook Signature Verification: Valid raw payload signature is accepted
         entity: {
           id: `pay_hook_${Date.now()}`,
           order_id: order.orderId,
-          amount: 40000,
+          amount: 47200,
           currency: 'INR',
           status: 'captured',
         },

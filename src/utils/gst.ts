@@ -43,6 +43,45 @@ export function formatWalletCreditDescription(
 }
 
 /**
+ * Idempotently creates a tax invoice row inside an active database transaction.
+ */
+export async function recordWalletRechargeInvoiceWithClient(
+  client: any,
+  params: {
+    paymentId: string;
+    userId: string;
+    baseAmount: number;
+    gstAmount: number;
+    totalAmount: number;
+    currency?: string;
+    referenceType?: string;
+  }
+): Promise<string> {
+  const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const idPart = params.paymentId.replace(/-/g, '').slice(0, 10).toUpperCase();
+  const invoiceNumber = `INV-RCH-${datePart}-${idPart}`;
+
+  await client.query(
+    `INSERT INTO invoices (
+      invoice_number, user_id, reference_type, reference_id,
+      subtotal, tax_amount, total_amount, currency, status, created_at, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'paid', NOW(), NOW())
+    ON CONFLICT (invoice_number) DO NOTHING`,
+    [
+      invoiceNumber,
+      params.userId,
+      params.referenceType || 'recharge',
+      params.paymentId,
+      params.baseAmount,
+      params.gstAmount,
+      params.totalAmount,
+      params.currency || 'INR',
+    ]
+  );
+  return invoiceNumber;
+}
+
+/**
  * Idempotently creates a tax invoice row for a settled wallet recharge payment.
  */
 export async function recordWalletRechargeInvoice(params: {

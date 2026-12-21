@@ -59,6 +59,7 @@ export async function runMigrations(closePool: boolean = true) {
       '030_serve_gem_images_from_backend.sql',
       '031_strict_astrologer_joined_billing.sql',
       '032_astrologer_25_percent_share.sql',
+      '033_platform_upgrades_and_fixes.sql',
     ];
 
     let appliedCount = 0;

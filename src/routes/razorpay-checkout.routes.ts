@@ -6,16 +6,16 @@ import {
   getRazorpayKeySecret,
   validateRazorpayConfig,
 } from '../config/razorpay.js';
-import { queryPostgres, queryPostgresSingle } from '../config/db.js';
+import { queryPostgres, queryPostgresSingle, pgPool } from '../config/db.js';
 import { WalletService } from '../services/wallet.service.js';
 import { authenticate, AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import {
-  calculateWalletRechargeBreakdown,
   formatWalletCreditDescription,
   isWalletRechargePurpose,
-  recordWalletRechargeInvoice,
+  recordWalletRechargeInvoiceWithClient,
   WALLET_RECHARGE_GST_PERCENT,
 } from '../utils/gst.js';
+import { resolveWalletRechargePricing } from '../services/recharge-packages.js';
 import {
   autoRefundIfCapturedAtGateway,
   ensureGatewayPaymentCapturedIfAuthorized,
@@ -48,7 +48,18 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
     return;
   }
 
-  const { amount, currency = 'INR', receipt, notes } = req.body || {};
+  const {
+    amount,
+    packageId,
+    package_id,
+    muhuratOrderId,
+    muhurat_order_id,
+    taxInclusive,
+    tax_inclusive,
+    currency = 'INR',
+    receipt,
+    notes,
+  } = req.body || {};
 
   // 3. Validate currency (ISO 4217 3-letter code)
   if (currency && (typeof currency !== 'string' || !/^[A-Za-z]{3}$/.test(currency))) {
@@ -57,15 +68,44 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
   }
   const upperCurrency = (currency || 'INR').toUpperCase();
 
-  // 4. Validate and enforce amount limits: integer between 100 paise (₹1) and 10,000,000 paise (₹100,000)
+  // 4. Validate and enforce authoritative amount calculation (single GST / fixed Muhurat price)
   let finalAmountSubunits: number;
   let baseAmountInr: number | null = null;
   let gstAmountInr = 0;
-  const purpose = String(notes?.purpose || req.body?.purpose || '').trim();
-  const isRecharge = isWalletRechargePurpose(purpose);
+  let resolvedPackageId: string | null = String(packageId || package_id || notes?.package_id || '').trim() || null;
+  const resolvedMuhuratOrderId = String(muhuratOrderId || muhurat_order_id || notes?.muhurat_order_id || '').trim() || null;
+  const isTaxInclusive = Boolean(taxInclusive ?? tax_inclusive ?? notes?.tax_inclusive);
+  const purpose = String(notes?.purpose || req.body?.purpose || (resolvedMuhuratOrderId ? 'muhurat_booking' : '')).trim();
+  const isRecharge = isWalletRechargePurpose(purpose) || Boolean(resolvedPackageId);
   const internalOrderId = notes?.order_id || req.body?.order_id;
 
-  if (internalOrderId) {
+  if (purpose === 'muhurat_booking' && resolvedMuhuratOrderId) {
+    const mOrder = await queryPostgresSingle<{
+      id: string;
+      amount: number;
+      service_fixed_price: number | null;
+      payment_status: string | null;
+    }>(
+      `SELECT mo.id, mo.amount, mo.payment_status, ms.fixed_price AS service_fixed_price
+       FROM muhurat_orders mo
+       LEFT JOIN muhurat_services ms ON ms.id = mo.service_id OR ms.slug = mo.event_type
+       WHERE mo.id = $1 AND mo.user_id = $2`,
+      [resolvedMuhuratOrderId, userId]
+    ).catch(() => null);
+
+    if (!mOrder) {
+      res.status(404).json({ error: 'Muhurat booking order not found' });
+      return;
+    }
+    if (mOrder.payment_status === 'paid') {
+      res.status(400).json({ error: 'This Muhurat booking is already paid' });
+      return;
+    }
+    const fixedPrice = Number(mOrder.service_fixed_price ?? mOrder.amount);
+    baseAmountInr = fixedPrice;
+    gstAmountInr = 0;
+    finalAmountSubunits = Math.round(fixedPrice * 100);
+  } else if (internalOrderId) {
     const existingOrder = await queryPostgresSingle<{
       amount: number;
       base_amount: number | null;
@@ -80,6 +120,12 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
       finalAmountSubunits = Math.round(Number(existingOrder.amount) * 100);
       baseAmountInr = Number(existingOrder.base_amount ?? existingOrder.amount);
       gstAmountInr = Number(existingOrder.gst_amount ?? 0);
+    } else if (isRecharge && resolvedPackageId) {
+      const pricing = resolveWalletRechargePricing({ packageId: resolvedPackageId });
+      resolvedPackageId = pricing.packageId;
+      baseAmountInr = pricing.baseAmount;
+      gstAmountInr = pricing.gstAmount;
+      finalAmountSubunits = Math.round(pricing.totalAmount * 100);
     } else {
       if (typeof amount !== 'number' || !Number.isInteger(amount) || amount < 100 || amount > 10000000) {
         res.status(400).json({
@@ -88,15 +134,22 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
         return;
       }
       if (isRecharge) {
-        const breakdown = calculateWalletRechargeBreakdown(amount / 100);
-        baseAmountInr = breakdown.baseAmount;
-        gstAmountInr = breakdown.gstAmount;
-        finalAmountSubunits = Math.round(breakdown.totalAmount * 100);
+        const pricing = resolveWalletRechargePricing({ amountInr: amount / 100, taxInclusive: isTaxInclusive });
+        resolvedPackageId = pricing.packageId;
+        baseAmountInr = pricing.baseAmount;
+        gstAmountInr = pricing.gstAmount;
+        finalAmountSubunits = Math.round(pricing.totalAmount * 100);
       } else {
         baseAmountInr = amount / 100;
         finalAmountSubunits = amount;
       }
     }
+  } else if (isRecharge && resolvedPackageId) {
+    const pricing = resolveWalletRechargePricing({ packageId: resolvedPackageId });
+    resolvedPackageId = pricing.packageId;
+    baseAmountInr = pricing.baseAmount;
+    gstAmountInr = pricing.gstAmount;
+    finalAmountSubunits = Math.round(pricing.totalAmount * 100);
   } else {
     if (typeof amount !== 'number' || !Number.isInteger(amount) || amount < 100 || amount > 10000000) {
       res.status(400).json({
@@ -105,10 +158,11 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
       return;
     }
     if (isRecharge) {
-      const breakdown = calculateWalletRechargeBreakdown(amount / 100);
-      baseAmountInr = breakdown.baseAmount;
-      gstAmountInr = breakdown.gstAmount;
-      finalAmountSubunits = Math.round(breakdown.totalAmount * 100);
+      const pricing = resolveWalletRechargePricing({ amountInr: amount / 100, taxInclusive: isTaxInclusive });
+      resolvedPackageId = pricing.packageId;
+      baseAmountInr = pricing.baseAmount;
+      gstAmountInr = pricing.gstAmount;
+      finalAmountSubunits = Math.round(pricing.totalAmount * 100);
     } else {
       baseAmountInr = amount / 100;
       finalAmountSubunits = amount;
@@ -193,16 +247,19 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
   try {
     const totalAmountInr = finalAmountSubunits / 100;
     const baseCreditInr = baseAmountInr ?? totalAmountInr;
+    const effectivePurpose = purpose || (resolvedMuhuratOrderId ? 'muhurat_booking' : isRecharge ? 'wallet_recharge' : 'checkout');
     const desc =
       isRecharge && gstAmountInr > 0
         ? `Wallet Recharge ₹${baseCreditInr.toFixed(2)} + 18% GST ₹${gstAmountInr.toFixed(2)}`
+        : resolvedMuhuratOrderId
+        ? `Muhurat Service Booking (${resolvedMuhuratOrderId})`
         : `Standard Checkout Order ${rzpOrder.id}`;
 
     const insertedPayment = await queryPostgresSingle<{ id: string }>(
       `INSERT INTO payments (
-        user_id, order_id, amount, base_amount, gst_amount, purpose, currency, status, gateway, description
+        user_id, order_id, amount, base_amount, gst_amount, purpose, package_id, muhurat_order_id, tax_inclusive, currency, status, gateway, description
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', 'razorpay', $8)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', 'razorpay', $11)
       ON CONFLICT (order_id) DO UPDATE SET updated_at = NOW()
       RETURNING id`,
       [
@@ -211,7 +268,10 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
         totalAmountInr,
         baseCreditInr,
         gstAmountInr,
-        purpose || null,
+        effectivePurpose,
+        resolvedPackageId,
+        resolvedMuhuratOrderId,
+        isTaxInclusive,
         upperCurrency,
         desc,
       ]
@@ -223,6 +283,13 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
          VALUES ($1, 1, 'razorpay', $2, 'initiated')`,
         [insertedPayment.id, rzpOrder.id]
       ).catch(() => {});
+
+      if (resolvedMuhuratOrderId) {
+        await queryPostgres(
+          `UPDATE muhurat_orders SET payment_id = $1, razorpay_order_id = $2, updated_at = NOW() WHERE id = $3 AND user_id = $4`,
+          [insertedPayment.id, rzpOrder.id, resolvedMuhuratOrderId, userId]
+        ).catch(() => {});
+      }
     }
   } catch (dbErr) {
     console.error('[Payments DB] Critical error persisting order before checkout:', dbErr);
@@ -237,6 +304,8 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
     base_amount: Math.round((baseAmountInr ?? finalAmountSubunits / 100) * 100),
     gst_amount: Math.round(gstAmountInr * 100),
     gst_rate: gstAmountInr > 0 ? WALLET_RECHARGE_GST_PERCENT : 0,
+    package_id: resolvedPackageId,
+    muhurat_order_id: resolvedMuhuratOrderId,
     currency: rzpOrder.currency,
     key_id: getRazorpayKeyId(),
   });
@@ -361,65 +430,119 @@ async function handleVerifyPayment(req: AuthenticatedRequest, res: Response): Pr
     return;
   }
 
-  // 7. SIGNATURE & GATEWAY CAPTURE VERIFIED: Mark internal payment record paid atomically & credit wallet
+  // 7. SIGNATURE & GATEWAY CAPTURE VERIFIED: Atomically mark paid + credit wallet / confirm Muhurat + invoice
+  let settledBalance = 0;
+  let invoiceNumber: string | null = null;
+  let alreadyPaid = false;
+
+  const client = await pgPool.connect();
   try {
-    const updatedRow = await queryPostgresSingle<{ id: string }>(
-      `UPDATE payments
-       SET payment_id = $1, signature = $2, status = 'paid', gateway_status = 'captured', updated_at = NOW()
-       WHERE order_id = $3 AND status != 'paid'
-       RETURNING id`,
-      [razorpay_payment_id, razorpay_signature, razorpay_order_id]
+    await client.query('BEGIN');
+
+    const lockedRes = await client.query<{
+      id: string;
+      status: string;
+      user_id: string;
+      amount: number;
+      base_amount: number | null;
+      gst_amount: number | null;
+      purpose: string | null;
+      muhurat_order_id: string | null;
+      currency: string;
+      payment_id: string | null;
+    }>(
+      'SELECT id, status, user_id, amount, base_amount, gst_amount, purpose, muhurat_order_id, currency, payment_id FROM payments WHERE order_id = $1 FOR UPDATE',
+      [razorpay_order_id]
     );
 
-    if (!updatedRow) {
+    const locked = lockedRes.rows[0];
+    if (!locked || locked.status === 'paid') {
+      alreadyPaid = true;
+      await client.query('COMMIT');
       res.status(200).json({
         status: 'success',
         message: 'Payment already verified',
         order_id: razorpay_order_id,
-        payment_id: existingPayment.payment_id || razorpay_payment_id,
+        payment_id: locked?.payment_id || razorpay_payment_id,
       });
       return;
     }
 
-    await queryPostgres(
+    await client.query(
+      `UPDATE payments
+       SET payment_id = $1, signature = $2, status = 'paid', gateway_status = 'captured', updated_at = NOW()
+       WHERE id = $3`,
+      [razorpay_payment_id, razorpay_signature, locked.id]
+    );
+
+    await client.query(
       `UPDATE payment_attempts
        SET status = 'successful', gateway_payment_id = $1, updated_at = NOW()
        WHERE payment_id = $2`,
-      [razorpay_payment_id, existingPayment.id]
-    ).catch(() => {});
+      [razorpay_payment_id, locked.id]
+    );
 
-    // Settle wallet credit to owner (base recharge amount excluding GST)
-    const totalPaidAmount = Number(existingPayment.amount);
-    const creditAmount = Number(existingPayment.base_amount ?? totalPaidAmount);
-    const gstAmount = Number(existingPayment.gst_amount ?? 0);
+    const totalPaidAmount = Number(locked.amount);
+    const creditAmount = Number(locked.base_amount ?? totalPaidAmount);
+    const gstAmount = Number(locked.gst_amount ?? 0);
+    const pPurpose = String(locked.purpose || '').trim().toLowerCase();
 
-    if (existingPayment.user_id) {
-      await WalletService.creditWallet(
-        existingPayment.user_id,
+    if (pPurpose === 'muhurat_booking' && locked.muhurat_order_id) {
+      await client.query(
+        `UPDATE muhurat_orders
+         SET payment_status = 'paid', status = 'confirmed', payment_id = $1,
+             razorpay_order_id = $2, razorpay_payment_id = $3, paid_at = NOW(), updated_at = NOW()
+         WHERE id = $4`,
+        [locked.id, razorpay_order_id, razorpay_payment_id, locked.muhurat_order_id]
+      );
+      invoiceNumber = await recordWalletRechargeInvoiceWithClient(client, {
+        paymentId: locked.id,
+        userId: locked.user_id,
+        baseAmount: totalPaidAmount,
+        gstAmount: 0,
+        totalAmount: totalPaidAmount,
+        currency: locked.currency || 'INR',
+        referenceType: 'muhurat',
+      });
+      const wRes = await client.query('SELECT balance FROM wallets WHERE user_id = $1', [locked.user_id]);
+      settledBalance = wRes.rows[0] ? Number(wRes.rows[0].balance) : 0;
+    } else if (locked.user_id) {
+      const creditRes = await WalletService.creditWalletWithClient(
+        client,
+        locked.user_id,
         creditAmount,
         'wallet_recharge',
-        existingPayment.id,
+        locked.id,
         formatWalletCreditDescription(creditAmount, gstAmount, totalPaidAmount, razorpay_payment_id)
       );
+      settledBalance = creditRes.balance;
 
-      if (gstAmount > 0) {
-        await recordWalletRechargeInvoice({
-          paymentId: existingPayment.id,
-          userId: existingPayment.user_id,
+      if (gstAmount > 0 || isWalletRechargePurpose(pPurpose)) {
+        invoiceNumber = await recordWalletRechargeInvoiceWithClient(client, {
+          paymentId: locked.id,
+          userId: locked.user_id,
           baseAmount: creditAmount,
           gstAmount,
           totalAmount: totalPaidAmount,
-          currency: existingPayment.currency || 'INR',
+          currency: locked.currency || 'INR',
+          referenceType: 'recharge',
         });
       }
     }
+
+    await client.query('COMMIT');
   } catch (dbErr) {
+    await client.query('ROLLBACK').catch(() => {});
     console.error('[Payments DB] Error settling wallet after payment capture:', dbErr);
     res.status(500).json({
       error: 'Unable to credit wallet right now. Please tap Retry or contact support if amount was debited.',
     });
     return;
+  } finally {
+    client.release();
   }
+
+  if (alreadyPaid) return;
 
   const verifiedCreditAmount = Number(existingPayment.base_amount ?? existingPayment.amount);
   const verifiedGstAmount = Number(existingPayment.gst_amount ?? 0);
@@ -427,11 +550,14 @@ async function handleVerifyPayment(req: AuthenticatedRequest, res: Response): Pr
   res.status(200).json({
     status: 'success',
     message: 'Payment verified successfully',
+    payment_record_id: existingPayment.id,
     order_id: razorpay_order_id,
     payment_id: razorpay_payment_id,
+    invoice_number: invoiceNumber,
     wallet_credited: verifiedCreditAmount,
     gst_amount: verifiedGstAmount,
     total_amount: Number(existingPayment.amount),
+    wallet_balance: settledBalance,
   });
 }
 
@@ -629,37 +755,81 @@ async function handleReconcilePayment(req: AuthenticatedRequest, res: Response):
 
     const captured = await findCapturedPaymentForOrder(existingPayment.order_id);
     if (captured) {
-      const updated = await queryPostgresSingle<{ id: string }>(
-        `UPDATE payments
-         SET payment_id = $1, status = 'paid', gateway_status = 'captured', updated_at = NOW()
-         WHERE id = $2 AND status = 'pending'
-         RETURNING id`,
-        [captured.id, existingPayment.id]
-      );
-
-      if (updated) {
-        const totalPaidAmount = Number(existingPayment.amount);
-        const creditAmount = Number(existingPayment.base_amount ?? totalPaidAmount);
-        const gstAmount = Number(existingPayment.gst_amount ?? 0);
-
-        await WalletService.creditWallet(
-          existingPayment.user_id,
-          creditAmount,
-          'wallet_recharge',
-          existingPayment.id,
-          formatWalletCreditDescription(creditAmount, gstAmount, totalPaidAmount, captured.id)
+      const recClient = await pgPool.connect();
+      try {
+        await recClient.query('BEGIN');
+        const lockedRec = await recClient.query<{
+          id: string;
+          status: string;
+          user_id: string;
+          amount: number;
+          base_amount: number | null;
+          gst_amount: number | null;
+          purpose: string | null;
+          muhurat_order_id: string | null;
+          currency: string;
+        }>(
+          'SELECT id, status, user_id, amount, base_amount, gst_amount, purpose, muhurat_order_id, currency FROM payments WHERE id = $1 FOR UPDATE',
+          [existingPayment.id]
         );
+        const recRow = lockedRec.rows[0];
+        if (recRow && recRow.status === 'pending') {
+          await recClient.query(
+            `UPDATE payments
+             SET payment_id = $1, status = 'paid', gateway_status = 'captured', updated_at = NOW()
+             WHERE id = $2`,
+            [captured.id, recRow.id]
+          );
+          const totalPaidAmount = Number(recRow.amount);
+          const creditAmount = Number(recRow.base_amount ?? totalPaidAmount);
+          const gstAmount = Number(recRow.gst_amount ?? 0);
+          const pPurpose = String(recRow.purpose || '').trim().toLowerCase();
 
-        if (gstAmount > 0) {
-          await recordWalletRechargeInvoice({
-            paymentId: existingPayment.id,
-            userId: existingPayment.user_id,
-            baseAmount: creditAmount,
-            gstAmount,
-            totalAmount: totalPaidAmount,
-            currency: existingPayment.currency || 'INR',
-          });
+          if (pPurpose === 'muhurat_booking' && recRow.muhurat_order_id) {
+            await recClient.query(
+              `UPDATE muhurat_orders
+               SET payment_status = 'paid', status = 'confirmed', payment_id = $1,
+                   razorpay_order_id = $2, razorpay_payment_id = $3, paid_at = NOW(), updated_at = NOW()
+               WHERE id = $4`,
+              [recRow.id, existingPayment.order_id, captured.id, recRow.muhurat_order_id]
+            );
+            await recordWalletRechargeInvoiceWithClient(recClient, {
+              paymentId: recRow.id,
+              userId: recRow.user_id,
+              baseAmount: totalPaidAmount,
+              gstAmount: 0,
+              totalAmount: totalPaidAmount,
+              currency: recRow.currency || 'INR',
+              referenceType: 'muhurat',
+            });
+          } else {
+            await WalletService.creditWalletWithClient(
+              recClient,
+              recRow.user_id,
+              creditAmount,
+              'wallet_recharge',
+              recRow.id,
+              formatWalletCreditDescription(creditAmount, gstAmount, totalPaidAmount, captured.id)
+            );
+            if (gstAmount > 0 || isWalletRechargePurpose(pPurpose)) {
+              await recordWalletRechargeInvoiceWithClient(recClient, {
+                paymentId: recRow.id,
+                userId: recRow.user_id,
+                baseAmount: creditAmount,
+                gstAmount,
+                totalAmount: totalPaidAmount,
+                currency: recRow.currency || 'INR',
+                referenceType: 'recharge',
+              });
+            }
+          }
         }
+        await recClient.query('COMMIT');
+      } catch (recErr) {
+        await recClient.query('ROLLBACK').catch(() => {});
+        throw recErr;
+      } finally {
+        recClient.release();
       }
 
       res.status(200).json({

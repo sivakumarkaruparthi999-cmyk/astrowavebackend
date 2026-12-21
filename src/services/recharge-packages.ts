@@ -1,0 +1,89 @@
+import { calculateWalletRechargeBreakdown, WALLET_RECHARGE_GST_RATE } from '../utils/gst.js';
+
+export interface RechargePackage {
+  id: string;
+  label: string;
+  baseAmount: number;
+  gstRatePercent: number;
+  gstAmount: number;
+  totalAmount: number;
+  popular?: boolean;
+}
+
+export const PREDEFINED_RECHARGE_BASE_AMOUNTS = [100, 200, 300, 500, 1000] as const;
+
+export const RECHARGE_PACKAGES: RechargePackage[] = PREDEFINED_RECHARGE_BASE_AMOUNTS.map((amt) => {
+  const b = calculateWalletRechargeBreakdown(amt);
+  return {
+    id: `pack_${amt}`,
+    label: `₹${amt.toLocaleString('en-IN')}`,
+    baseAmount: b.baseAmount,
+    gstRatePercent: b.gstRatePercent,
+    gstAmount: b.gstAmount,
+    totalAmount: b.totalAmount,
+    popular: amt === 500,
+  };
+});
+
+export function getRechargePackageById(packageId?: string | null): RechargePackage | null {
+  if (!packageId) return null;
+  const clean = String(packageId).trim().toLowerCase();
+  return RECHARGE_PACKAGES.find((p) => p.id === clean || String(p.baseAmount) === clean) || null;
+}
+
+/**
+ * Resolves authoritative wallet recharge breakdown while preventing GST double-taxation:
+ * - If packageId is provided, uses the authoritative backend package base amount and applies 18% GST once.
+ * - If taxInclusive is true (caller already included 18% GST), extracts base = total / 1.18 and gst = total - base.
+ * - Otherwise treats amountInr as base wallet credit (excluding GST) and computes 18% GST once.
+ */
+export function resolveWalletRechargePricing(params: {
+  packageId?: string | null;
+  amountInr?: number | null;
+  taxInclusive?: boolean;
+}): {
+  packageId: string | null;
+  baseAmount: number;
+  gstAmount: number;
+  totalAmount: number;
+  taxInclusiveExtracted: boolean;
+} {
+  const pkg = getRechargePackageById(params.packageId);
+  if (pkg) {
+    return {
+      packageId: pkg.id,
+      baseAmount: pkg.baseAmount,
+      gstAmount: pkg.gstAmount,
+      totalAmount: pkg.totalAmount,
+      taxInclusiveExtracted: false,
+    };
+  }
+
+  const raw = Number(params.amountInr || 0);
+  if (!Number.isFinite(raw) || raw <= 0) {
+    throw new Error('Valid numeric recharge amount is required');
+  }
+
+  if (params.taxInclusive) {
+    const cleanTotal = Math.round(raw * 100) / 100;
+    const extractedBase = Math.round((cleanTotal / (1 + WALLET_RECHARGE_GST_RATE)) * 100) / 100;
+    const extractedGst = Math.round((cleanTotal - extractedBase) * 100) / 100;
+    return {
+      packageId: null,
+      baseAmount: extractedBase,
+      gstAmount: extractedGst,
+      totalAmount: cleanTotal,
+      taxInclusiveExtracted: true,
+    };
+  }
+
+  const breakdown = calculateWalletRechargeBreakdown(raw);
+  const matchingPkg = RECHARGE_PACKAGES.find((p) => p.baseAmount === breakdown.baseAmount);
+  return {
+    packageId: matchingPkg?.id || null,
+    baseAmount: breakdown.baseAmount,
+    gstAmount: breakdown.gstAmount,
+    totalAmount: breakdown.totalAmount,
+    taxInclusiveExtracted: false,
+  };
+}

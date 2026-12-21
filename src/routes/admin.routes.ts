@@ -12,21 +12,39 @@ import {
 
 const router = Router();
 
-// Protect all admin routes with authentication and admin/super_admin role
-router.use(authenticate, requireRole(['admin', 'super_admin']));
+// All admin endpoints require authentication and an operational admin/staff role
+router.use(authenticate, requireRole(['admin', 'super_admin', 'finance', 'support']));
+
+const adminOnly = requireRole(['admin', 'super_admin']);
+const financeAllowed = requireRole(['admin', 'super_admin', 'finance']);
 
 router.get('/stats', AdminController.getDashboardStats);
 router.get('/users', validatePagination, AdminController.listUsers);
-router.put('/users/:id', validateUuidParam('id'), validateBody(adminUpdateUserSchema), AdminController.updateUserStatus);
-router.post('/users/:id/wallet', validateUuidParam('id'), validateBody(adminCreditWalletSchema), AdminController.creditUserWallet);
+router.put('/users/:id', adminOnly, validateUuidParam('id'), validateBody(adminUpdateUserSchema), AdminController.updateUserStatus);
+router.post('/users/:id/wallet', adminOnly, validateUuidParam('id'), validateBody(adminCreditWalletSchema), AdminController.creditUserWallet);
+
 router.get('/astrologers', validatePagination, AdminController.listAstrologers);
-router.delete('/astrologers/:id', validateUuidParam('id'), AdminController.deleteAstrologer);
-router.post('/astrologers/clear-test-data', AdminController.clearTestAstrologers);
-router.get('/astrologers/:id/earnings', validateUuidParam('id'), AdminController.getAstrologerEarnings);
-router.post('/astrologers/:id/payout', validateUuidParam('id'), AdminController.markPayoutDone);
-router.put('/astrologers/:id/verify', validateUuidParam('id'), validateBody(adminVerifyAstrologerSchema), AdminController.verifyAstrologer);
-router.get('/audit-logs', validatePagination, AdminController.listAuditLogs);
+router.delete('/astrologers/:id', adminOnly, validateUuidParam('id'), AdminController.deleteAstrologer);
+router.post('/astrologers/clear-test-data', adminOnly, AdminController.clearTestAstrologers);
+router.get('/astrologers/:id/earnings', financeAllowed, validateUuidParam('id'), AdminController.getAstrologerEarnings);
+router.post('/astrologers/:id/payout', financeAllowed, validateUuidParam('id'), AdminController.markPayoutDone);
+router.put('/astrologers/:id/verify', adminOnly, validateUuidParam('id'), validateBody(adminVerifyAstrologerSchema), AdminController.verifyAstrologer);
+
+// Financial, Recharge GST, Bank Verification, Withdrawal & Muhurat Monitoring (Module 7)
+router.get('/recharges', financeAllowed, validatePagination, AdminController.listRecharges);
+router.get('/transactions', financeAllowed, validatePagination, AdminController.listRecharges);
+router.get('/consultations', validatePagination, AdminController.listConsultations);
+router.get('/muhurat/services', AdminController.listMuhuratServices);
+router.put('/muhurat/services/:id', adminOnly, validateUuidParam('id'), AdminController.updateMuhuratService);
+router.get('/muhurat/bookings', AdminController.listMuhuratBookings);
+router.put('/muhurat/bookings/:id', validateUuidParam('id'), AdminController.updateMuhuratBooking);
+router.get('/bank-accounts', financeAllowed, AdminController.listBankAccounts);
+router.put('/bank-accounts/:id/verify', financeAllowed, validateUuidParam('id'), AdminController.verifyBankAccount);
+router.get('/payouts', financeAllowed, AdminController.listPayoutRequests);
+router.post('/payouts/:id/process', financeAllowed, validateUuidParam('id'), AdminController.processPayoutRequest);
+
+router.get('/audit-logs', adminOnly, validatePagination, AdminController.listAuditLogs);
 router.get('/notifications', AdminController.getAdminNotifications);
-router.post('/notifications/broadcast', AdminController.broadcastNotification);
+router.post('/notifications/broadcast', adminOnly, AdminController.broadcastNotification);
 
 export default router;

@@ -383,32 +383,138 @@ export class AstrologersController {
   static async getEarnings(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const astrologerId = req.user?.userId;
-      const earnings = await queryPostgresSingle(
-        'SELECT * FROM provider_earnings WHERE provider_id = $1',
-        [astrologerId]
-      );
+      if (!astrologerId) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
 
-      const commissions = await queryPostgres(
-        'SELECT * FROM commissions WHERE provider_id = $1 ORDER BY created_at DESC LIMIT 50',
-        [astrologerId]
-      );
+      const [
+        earnings,
+        payoutSummary,
+        commissionsSummary,
+        todaySummary,
+        pendingActiveSummary,
+        accounts,
+        commissions,
+        payoutRequests,
+        ledger,
+      ] = await Promise.all([
+        queryPostgresSingle('SELECT * FROM provider_earnings WHERE provider_id = $1', [astrologerId]),
+        queryPostgresSingle<{
+          processing_total: number;
+          completed_total: number;
+          failed_total: number;
+        }>(
+          `SELECT
+             COALESCE(SUM(amount) FILTER (WHERE status IN ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING')), 0) AS processing_total,
+             COALESCE(SUM(amount) FILTER (WHERE status = 'COMPLETED'), 0) AS completed_total,
+             COALESCE(SUM(amount) FILTER (WHERE status IN ('FAILED', 'REJECTED')), 0) AS failed_total
+           FROM payout_requests
+           WHERE provider_id = $1`,
+          [astrologerId]
+        ),
+        queryPostgresSingle<{ total_net: number }>(
+          'SELECT COALESCE(SUM(provider_net_amount), 0) AS total_net FROM commissions WHERE provider_id = $1',
+          [astrologerId]
+        ),
+        queryPostgresSingle<{ today_net: number }>(
+          `SELECT COALESCE(SUM(provider_net_amount), 0) AS today_net
+           FROM commissions
+           WHERE provider_id = $1
+             AND (created_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date`,
+          [astrologerId]
+        ),
+        queryPostgresSingle<{ active_unsettled: number }>(
+          `SELECT COALESCE(SUM(astrologer_earnings), 0) AS active_unsettled
+           FROM consultations
+           WHERE astrologer_id = $1 AND state = 'ACTIVE'`,
+          [astrologerId]
+        ),
+        queryPostgres(
+          `SELECT id, account_type, account_holder_name, bank_name, account_number_masked, account_number_last4,
+                  ifsc_code, is_verified, verification_status, failure_reason, is_primary
+           FROM payout_accounts
+           WHERE provider_id = $1
+           ORDER BY is_primary DESC, created_at DESC`,
+          [astrologerId]
+        ),
+        queryPostgres(
+          'SELECT * FROM commissions WHERE provider_id = $1 ORDER BY created_at DESC LIMIT 100',
+          [astrologerId]
+        ),
+        queryPostgres(
+          `SELECT pr.*,
+                  pa.bank_name,
+                  pa.account_number_masked,
+                  pa.account_number_last4,
+                  pa.ifsc_code
+           FROM payout_requests pr
+           LEFT JOIN payout_accounts pa ON pa.id = pr.payout_account_id
+           WHERE pr.provider_id = $1
+           ORDER BY pr.created_at DESC
+           LIMIT 50`,
+          [astrologerId]
+        ),
+        queryPostgres(
+          `SELECT id, transaction_uid, amount, type, balance_after, pending_after,
+                  reference_type, reference_id, description, created_at
+           FROM provider_wallet_transactions
+           WHERE provider_id = $1
+           ORDER BY created_at DESC
+           LIMIT 100`,
+          [astrologerId]
+        ),
+      ]);
 
-      const payoutRequests = await queryPostgres(
-        'SELECT * FROM payout_requests WHERE provider_id = $1 ORDER BY created_at DESC LIMIT 20',
-        [astrologerId]
+      const totalEarned = Number(earnings?.total_earned ?? commissionsSummary?.total_net ?? 0);
+      const availableBalance = Number(earnings?.available_balance ?? 0);
+      const processingWithdrawals = Number(
+        earnings?.pending_payout_amount ?? payoutSummary?.processing_total ?? 0
       );
+      const completedWithdrawals = Number(
+        earnings?.withdrawn_amount ?? payoutSummary?.completed_total ?? 0
+      );
+      const failedWithdrawals = Number(payoutSummary?.failed_total ?? 0);
+      const pendingBalance = Number(pendingActiveSummary?.active_unsettled ?? 0);
+      const verifiedAccounts = (accounts || []).filter(
+        (a: any) => Boolean(a.is_verified && a.verification_status === 'verified')
+      );
+      const bankStatus =
+        !accounts || accounts.length === 0
+          ? 'not_connected'
+          : verifiedAccounts.length > 0
+          ? 'verified'
+          : accounts.some((a: any) => a.verification_status === 'verification_pending')
+          ? 'verification_pending'
+          : 'verification_failed';
+
+      const withdrawableBalance = verifiedAccounts.length > 0 ? availableBalance : 0;
+      const minWithdrawalAmount = Number(process.env.MIN_WITHDRAWAL_AMOUNT || 100);
+
+      const normalizedEarnings = {
+        total_earned: totalEarned,
+        available_balance: availableBalance,
+        pending_balance: pendingBalance,
+        withdrawable_balance: withdrawableBalance,
+        pending_payout_amount: processingWithdrawals,
+        processing_withdrawals: processingWithdrawals,
+        withdrawn_amount: completedWithdrawals,
+        completed_withdrawals: completedWithdrawals,
+        failed_withdrawals: failedWithdrawals,
+        today_earnings: Number(todaySummary?.today_net ?? 0),
+        min_withdrawal_amount: minWithdrawalAmount,
+        bank_status: bankStatus,
+        has_verified_bank: verifiedAccounts.length > 0,
+      };
 
       res.status(200).json({
         success: true,
         data: {
-          earnings: earnings || {
-            total_earned: 0,
-            available_balance: 0,
-            withdrawn_amount: 0,
-            pending_payout_amount: 0,
-          },
+          earnings: normalizedEarnings,
+          summary: normalizedEarnings,
           commissions: commissions || [],
           payoutRequests: payoutRequests || [],
+          ledger: ledger || [],
         },
       });
     } catch (err) {

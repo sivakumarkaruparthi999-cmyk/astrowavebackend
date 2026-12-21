@@ -6,6 +6,7 @@ import { BillingService } from '../services/billing.service.js';
 import { CallsService } from '../services/calls.service.js';
 import { StorageService } from '../services/storage.service.js';
 import { AstrologyEngineService } from '../services/astrology.service.js';
+import { formatPgDateIso, formatBirthTime12hStrict, normalizeBirthTime24h } from '../utils/birth-time.js';
 import { ChatMessage } from '../models/mongo/ChatMessage.js';
 import { inMemoryChatStore } from './chat.controller.js';
 import mongoose from 'mongoose';
@@ -13,7 +14,8 @@ import crypto from 'crypto';
 
 function formatBirthDateVerbose(dobValue?: string | Date | null): string | null {
   if (!dobValue) return null;
-  const iso = dobValue instanceof Date ? dobValue.toISOString().split('T')[0] : String(dobValue).trim().split('T')[0];
+  const iso = formatPgDateIso(dobValue);
+  if (!iso) return null;
   const parsed = new Date(`${iso}T00:00:00Z`);
   if (isNaN(parsed.getTime())) return iso || null;
   const day = parsed.getUTCDate();
@@ -23,15 +25,7 @@ function formatBirthDateVerbose(dobValue?: string | Date | null): string | null 
 }
 
 function formatBirthTime12h(tobValue?: string | null): string | null {
-  if (!tobValue) return null;
-  const clean = String(tobValue).trim();
-  const match = clean.match(/^(\d{1,2}):(\d{2})/);
-  if (!match) return clean;
-  let hours = Number(match[1]);
-  const minutes = match[2];
-  const ampm = hours >= 12 ? 'PM' : 'AM';
-  hours = hours % 12 || 12;
-  return `${String(hours).padStart(2, '0')}:${minutes} ${ampm}`;
+  return formatBirthTime12hStrict(tobValue);
 }
 
 function formatGenderLabel(genderValue?: string | null): string | null {
@@ -287,9 +281,7 @@ export class ConsultationsController {
            WHERE u.id = $1`,
           [userId]
         );
-        const formattedDob = existingDetails?.date_of_birth
-          ? new Date(existingDetails.date_of_birth).toISOString().split('T')[0]
-          : null;
+        const formattedDob = formatPgDateIso(existingDetails?.date_of_birth) || null;
 
         if ((existing.type || type) === 'chat') {
           await seedInitialChatIntroMessages({
@@ -406,9 +398,7 @@ export class ConsultationsController {
         [userId]
       );
       const customerName = userProfile?.full_name || 'Customer';
-      const customerDob = userProfile?.date_of_birth
-        ? new Date(userProfile.date_of_birth).toISOString().split('T')[0]
-        : null;
+      const customerDob = formatPgDateIso(userProfile?.date_of_birth) || null;
 
       if (type === 'chat') {
         await seedInitialChatIntroMessages({
@@ -756,11 +746,16 @@ export class ConsultationsController {
       const callerId = req.user?.userId;
       const callerRole = req.user?.role;
       const { id } = req.params;
+      const allowApproximate = String(req.query.approximate || '').toLowerCase() === 'true';
 
       const row = await queryPostgresSingle(
         `SELECT c.id, c.user_id, c.astrologer_id,
                 cp.full_name AS customer_name,
                 cp.gender AS profile_gender,
+                cp.latitude AS profile_latitude,
+                cp.longitude AS profile_longitude,
+                cp.timezone AS profile_timezone,
+                cp.birth_time_unknown AS profile_birth_time_unknown,
                 COALESCE(cp.date_of_birth, ukp.birth_date) AS raw_birth_date,
                 COALESCE(cp.time_of_birth, ukp.birth_time) AS raw_birth_time,
                 COALESCE(cp.place_of_birth, ukp.birth_place) AS raw_birth_place,
@@ -769,11 +764,12 @@ export class ConsultationsController {
                 ukp.latitude AS ukp_latitude,
                 ukp.longitude AS ukp_longitude,
                 ukp.timezone AS ukp_timezone,
-                ukp.ayanamsha AS ukp_ayanamsha
+                ukp.ayanamsha AS ukp_ayanamsha,
+                ukp.birth_time_unknown AS ukp_birth_time_unknown
          FROM consultations c
          LEFT JOIN profiles cp ON c.user_id = cp.id
          LEFT JOIN LATERAL (
-           SELECT name, gender, birth_date, birth_time, birth_place, latitude, longitude, timezone, ayanamsha
+           SELECT name, gender, birth_date, birth_time, birth_place, latitude, longitude, timezone, ayanamsha, birth_time_unknown
            FROM user_kundli_profiles
            WHERE user_id = c.user_id
            ORDER BY created_at DESC
@@ -798,14 +794,9 @@ export class ConsultationsController {
 
       const customerName = row.customer_name || row.kundli_name || 'Customer';
       const birthPlace = row.raw_birth_place ? String(row.raw_birth_place).trim() : '';
-
-      let birthDateIso = '';
-      if (row.raw_birth_date) {
-        birthDateIso =
-          row.raw_birth_date instanceof Date
-            ? row.raw_birth_date.toISOString().split('T')[0]
-            : String(row.raw_birth_date).trim().split('T')[0];
-      }
+      const birthDateIso = formatPgDateIso(row.raw_birth_date);
+      const exactBirthTime24 = normalizeBirthTime24h(row.raw_birth_time, false);
+      const isMarkedUnknown = Boolean(row.profile_birth_time_unknown || row.ukp_birth_time_unknown);
 
       if (!/^\d{4}-\d{2}-\d{2}$/.test(birthDateIso) || isNaN(Date.parse(birthDateIso))) {
         res.status(200).json({
@@ -813,8 +804,11 @@ export class ConsultationsController {
           data: {
             customerName,
             dateOfBirth: 'Not provided',
-            birthTime: formatBirthTime12h(row.raw_birth_time) || 'Not provided',
+            birthDateIso: null,
+            birthTime: formatBirthTime12h(exactBirthTime24) || 'Not provided',
+            birthTime24: exactBirthTime24,
             birthPlace: birthPlace || 'Not provided',
+            timezone: row.ukp_timezone || row.profile_timezone || 'Asia/Kolkata',
             latitude: 20.5937,
             longitude: 78.9629,
             rashi: 'Birth details pending',
@@ -825,32 +819,16 @@ export class ConsultationsController {
             dashas: [],
             doshas: [],
             hasBirthData: false,
+            hasBirthTime: Boolean(exactBirthTime24),
+            birthTimeMissing: !exactBirthTime24,
+            birthTimeUnknown: isMarkedUnknown,
+            isApproximateTime: false,
           },
         });
         return;
       }
 
-      // Normalize birth time to 24h HH:mm (default noon if time omitted)
-      let birthTime24 = '12:00';
-      if (row.raw_birth_time) {
-        const rawTimeStr = String(row.raw_birth_time).trim();
-        const amPmMatch = rawTimeStr.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)$/i);
-        if (amPmMatch) {
-          let hh = Number(amPmMatch[1]);
-          const mm = amPmMatch[2];
-          const period = amPmMatch[3].toUpperCase();
-          if (period === 'PM' && hh < 12) hh += 12;
-          if (period === 'AM' && hh === 12) hh = 0;
-          birthTime24 = `${String(hh).padStart(2, '0')}:${mm}`;
-        } else {
-          const m24 = rawTimeStr.match(/^([01]?\d|2[0-3]):([0-5]\d)/);
-          if (m24) {
-            birthTime24 = `${String(Number(m24[1])).padStart(2, '0')}:${m24[2]}`;
-          }
-        }
-      }
-
-      // Resolve coordinates (stored coordinates first, then common Indian city lookup, else India center)
+      // Resolve coordinates (stored profile/ukp coordinates first, then city lookup, else India center)
       const CITY_COORDS: Record<string, [number, number]> = {
         tuni: [17.357, 82.548],
         narsipatnam: [17.667, 82.612],
@@ -874,8 +852,10 @@ export class ConsultationsController {
         jaipur: [26.9124, 75.7873],
       };
 
-      let latitude = Number(row.ukp_latitude);
-      let longitude = Number(row.ukp_longitude);
+      const storedLat = Number(row.ukp_latitude ?? row.profile_latitude);
+      const storedLng = Number(row.ukp_longitude ?? row.profile_longitude);
+      let latitude = storedLat;
+      let longitude = storedLng;
       if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || (latitude === 0 && longitude === 0)) {
         const lowerPlace = birthPlace.toLowerCase();
         const cityEntry = Object.entries(CITY_COORDS).find(([city]) => lowerPlace.includes(city));
@@ -883,15 +863,51 @@ export class ConsultationsController {
         longitude = cityEntry ? cityEntry[1][1] : 78.9629;
       }
 
+      const timezone = row.ukp_timezone || row.profile_timezone || 'Asia/Kolkata';
+
+      // NEVER silently substitute missing birth time with 12:00 unless explicit approximate=true fallback is requested
+      if (!exactBirthTime24 && !allowApproximate) {
+        res.status(200).json({
+          success: true,
+          data: {
+            customerName,
+            dateOfBirth: formatBirthDateVerbose(birthDateIso) || birthDateIso,
+            birthDateIso,
+            birthTime: null,
+            birthTime24: null,
+            birthPlace: birthPlace || 'India',
+            timezone,
+            latitude,
+            longitude,
+            rashi: 'Birth time required',
+            nakshatra: 'N/A',
+            lagna: 'Birth time required',
+            sunSign: 'N/A',
+            planets: [],
+            dashas: [],
+            doshas: [],
+            hasBirthData: true,
+            hasBirthTime: false,
+            birthTimeMissing: true,
+            birthTimeUnknown: isMarkedUnknown,
+            isApproximateTime: false,
+          },
+        });
+        return;
+      }
+
+      const effectiveBirthTime24 = exactBirthTime24 || '12:00';
+      const isApproximate = !exactBirthTime24 && allowApproximate;
+
       const generated = AstrologyEngineService.generateKundli({
         name: customerName,
         gender: row.profile_gender || row.kundli_gender || undefined,
         birthDate: birthDateIso,
-        birthTime: birthTime24,
+        birthTime: effectiveBirthTime24,
         birthPlace: birthPlace || 'India',
         latitude,
         longitude,
-        timezone: row.ukp_timezone || 'Asia/Kolkata',
+        timezone,
         ayanamsha: row.ukp_ayanamsha || 'LAHIRI',
       });
 
@@ -976,8 +992,11 @@ export class ConsultationsController {
         data: {
           customerName,
           dateOfBirth: formatBirthDateVerbose(birthDateIso) || birthDateIso,
-          birthTime: formatBirthTime12h(birthTime24) || birthTime24,
+          birthDateIso,
+          birthTime: exactBirthTime24 ? (formatBirthTime12h(exactBirthTime24) || exactBirthTime24) : 'Approximate (12:00 PM Solar)',
+          birthTime24: effectiveBirthTime24,
           birthPlace: birthPlace || 'India',
+          timezone,
           latitude,
           longitude,
           rashi: `${generated.moonDetails.rashiEnglish} (${generated.moonDetails.rashiSanskrit})`,
@@ -987,9 +1006,137 @@ export class ConsultationsController {
           planets: planetsArray,
           dashas,
           doshas,
+          d1Chart: generated.charts?.d1 || {},
           hasBirthData: true,
+          hasBirthTime: Boolean(exactBirthTime24),
+          birthTimeMissing: !exactBirthTime24,
+          birthTimeUnknown: isMarkedUnknown,
+          isApproximateTime: isApproximate,
+          birthInputMeta: generated.birthInputMeta,
         },
       });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  /**
+   * Allows the assigned astrologer (or customer/admin) to update exact birth date, time, place, or timezone
+   * (or explicitly mark birth time unknown) and immediately recalculate the consultation Kundali.
+   */
+  static async saveCustomerKundliBirthDetails(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const callerId = req.user?.userId;
+      const callerRole = req.user?.role;
+      const { id } = req.params;
+      const {
+        birthDate,
+        birthTime,
+        birthPlace,
+        timezone = 'Asia/Kolkata',
+        latitude,
+        longitude,
+        birthTimeUnknown = false,
+        generateApproximateIfUnknown = false,
+      } = req.body || {};
+
+      const consultation = await queryPostgresSingle<{ id: string; user_id: string; astrologer_id: string }>(
+        'SELECT id, user_id, astrologer_id FROM consultations WHERE id = $1',
+        [id]
+      );
+      if (!consultation) {
+        res.status(404).json({ success: false, error: 'Consultation not found' });
+        return;
+      }
+
+      const isAuthorized =
+        consultation.user_id === callerId ||
+        consultation.astrologer_id === callerId ||
+        ['admin', 'super_admin'].includes(callerRole || '');
+      if (!isAuthorized) {
+        res.status(403).json({ success: false, error: 'Forbidden' });
+        return;
+      }
+
+      const normalizedDob = birthDate ? formatPgDateIso(birthDate) : null;
+      if (normalizedDob && isNaN(Date.parse(normalizedDob))) {
+        res.status(400).json({ success: false, error: 'Invalid birthDate format (expected YYYY-MM-DD)' });
+        return;
+      }
+
+      let normalizedTime24: string | null = null;
+      if (!birthTimeUnknown && birthTime !== undefined && birthTime !== null && String(birthTime).trim() !== '') {
+        normalizedTime24 = normalizeBirthTime24h(birthTime, true);
+        if (!normalizedTime24) {
+          res.status(400).json({ success: false, error: 'Invalid birthTime format (expected HH:mm or hh:mm AM/PM)' });
+          return;
+        }
+      }
+
+      if (!birthTimeUnknown && !normalizedTime24) {
+        res.status(400).json({
+          success: false,
+          error: 'Please enter the exact birth time or mark birth time as unknown.',
+        });
+        return;
+      }
+
+      const cleanPlace = birthPlace !== undefined ? String(birthPlace).trim() : null;
+      const cleanTz = String(timezone || 'Asia/Kolkata').trim();
+      const latNum = latitude !== undefined && latitude !== null ? Number(latitude) : null;
+      const lngNum = longitude !== undefined && longitude !== null ? Number(longitude) : null;
+
+      await queryPostgres(
+        `UPDATE profiles
+         SET date_of_birth = COALESCE($1, date_of_birth),
+             time_of_birth = CASE WHEN $2::boolean THEN NULL ELSE COALESCE($3::time, time_of_birth) END,
+             birth_time_unknown = $2,
+             place_of_birth = COALESCE($4, place_of_birth),
+             timezone = COALESCE($5, timezone),
+             latitude = COALESCE($6, latitude),
+             longitude = COALESCE($7, longitude),
+             updated_at = NOW()
+         WHERE id = $8`,
+        [
+          normalizedDob,
+          Boolean(birthTimeUnknown),
+          normalizedTime24,
+          cleanPlace || null,
+          cleanTz,
+          Number.isFinite(latNum as number) ? latNum : null,
+          Number.isFinite(lngNum as number) ? lngNum : null,
+          consultation.user_id,
+        ]
+      );
+
+      if (normalizedDob && cleanPlace) {
+        await queryPostgres(
+          `INSERT INTO user_kundli_profiles (
+             user_id, name, birth_date, birth_time, birth_time_unknown, birth_place,
+             latitude, longitude, timezone, ayanamsha
+           )
+           SELECT u.id, COALESCE(p.full_name, 'Customer'), $2, $3, $4, $5, $6, $7, $8, 'LAHIRI'
+           FROM users u
+           LEFT JOIN profiles p ON p.id = u.id
+           WHERE u.id = $1`,
+          [
+            consultation.user_id,
+            normalizedDob,
+            normalizedTime24,
+            Boolean(birthTimeUnknown),
+            cleanPlace,
+            Number.isFinite(latNum as number) ? latNum : null,
+            Number.isFinite(lngNum as number) ? lngNum : null,
+            cleanTz,
+          ]
+        ).catch(() => {});
+      }
+
+      if (birthTimeUnknown && generateApproximateIfUnknown) {
+        req.query = { ...req.query, approximate: 'true' };
+      }
+
+      await ConsultationsController.getCustomerKundli(req, res);
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
     }

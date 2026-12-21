@@ -142,9 +142,11 @@ export const updateProfileSchema = z
     avatarUrl: z.string().optional(),
     avatar_url: z.string().optional(),
     profilePhoto: z.string().optional(),
-    dateOfBirth: z.string().max(50).optional(),
-    timeOfBirth: z.string().max(50).optional(),
-    placeOfBirth: z.string().max(100).optional(),
+    dateOfBirth: z.string().max(50).nullable().optional(),
+    timeOfBirth: z.string().max(50).nullable().optional(),
+    birthTimeUnknown: z.boolean().optional(),
+    timezone: z.string().max(100).optional(),
+    placeOfBirth: z.string().max(100).nullable().optional(),
     gender: z.preprocess((val) => typeof val === 'string' ? val.toLowerCase() : val, z.enum(['male', 'female', 'other'])).optional(),
     latitude: z.number().min(-90).max(90).optional(),
     longitude: z.number().min(-180).max(180).optional(),
@@ -154,7 +156,10 @@ export const updateProfileSchema = z
 
 export const paymentOrderSchema = z
   .object({
-    amount: z.number().positive({ message: 'Amount must be greater than 0' }).max(100000, { message: 'Maximum recharge is 100,000' }),
+    amount: z.number().positive({ message: 'Amount must be greater than 0' }).max(100000, { message: 'Maximum recharge is 100,000' }).optional(),
+    packageId: z.string().max(50).optional(),
+    muhuratOrderId: z.string().refine(isValidUuid, { message: 'Must be a valid UUID' }).optional(),
+    taxInclusive: z.boolean().optional(),
     currency: z.string().length(3).default('INR'),
     purpose: z.string().max(100).optional(),
     consultationId: z.string().refine(isValidUuid, { message: 'Must be a valid UUID' }).optional(),

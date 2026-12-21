@@ -5,11 +5,34 @@ import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { disconnectUserSockets, getSocketServer } from '../websocket/socket.server.js';
 import { StorageService } from '../services/storage.service.js';
 import { WalletService } from '../services/wallet.service.js';
+import {
+  getLast4Digits,
+  maskBankAccountNumber,
+  maskSensitiveIdentifier,
+} from '../utils/bank-encryption.js';
+import { serializeMaskedPayoutAccount } from './payouts.controller.js';
 
 export class AdminController {
   static async getDashboardStats(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
-      // 1. Auto-cleanup stale consultations left in REQUESTED/ACCEPTED/ACTIVE for > 1 hour
+      // 1. Auto-settle & cleanup stale consultations left in REQUESTED/ACCEPTED/ACTIVE for > 1 hour
+      const staleActive = await queryPostgres<{ id: string; elapsed_secs: number }>(
+        `SELECT id,
+                GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - astrologer_joined_at)))::int) AS elapsed_secs
+         FROM consultations
+         WHERE state = 'ACTIVE'
+           AND astrologer_joined_at IS NOT NULL
+           AND created_at < NOW() - INTERVAL '1 hour'
+         LIMIT 25`
+      ).catch(() => []);
+
+      for (const sc of staleActive || []) {
+        await queryPostgres(
+          `SELECT settle_consultation_billing_atomic($1, $2, 75.00, $3)`,
+          [sc.id, sc.elapsed_secs || 0, `stale_cleanup_${sc.id}`]
+        ).catch(() => {});
+      }
+
       await queryPostgres(`
         UPDATE consultations
         SET state = CASE WHEN state = 'REQUESTED' THEN 'CANCELLED' ELSE 'ENDED' END,
@@ -59,8 +82,21 @@ export class AdminController {
         WHERE state = 'ENDED'
       `);
       const paymentRevenue = await queryPostgresSingle(
-        "SELECT COALESCE(SUM(amount), 0) AS revenue FROM payments WHERE status = 'paid'"
+        `SELECT COALESCE(SUM(amount), 0) AS revenue,
+                COALESCE(SUM(COALESCE(base_amount, amount)), 0) AS base_revenue,
+                COALESCE(SUM(COALESCE(gst_amount, 0)), 0) AS gst_collected
+         FROM payments WHERE status = 'paid'`
       );
+      const payoutStats = await queryPostgresSingle(
+        `SELECT COUNT(*) FILTER (WHERE status IN ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING'))::int AS pending_count,
+                COALESCE(SUM(amount) FILTER (WHERE status IN ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING')), 0) AS pending_amount
+         FROM payout_requests`
+      ).catch(() => ({ pending_count: 0, pending_amount: 0 }));
+      const muhuratStats = await queryPostgresSingle(
+        `SELECT COUNT(*) FILTER (WHERE payment_status = 'paid')::int AS paid_count,
+                COALESCE(SUM(amount) FILTER (WHERE payment_status = 'paid'), 0) AS paid_amount
+         FROM muhurat_orders`
+      ).catch(() => ({ paid_count: 0, paid_amount: 0 }));
 
       const grossRevenue = Math.max(
         Number(consultRevenue?.gross_revenue || 0),
@@ -118,6 +154,12 @@ export class AdminController {
           activeConsultations: Number(activeConsultations?.count || 0),
           totalRevenue: grossRevenue,
           platformEarnings,
+          totalGstCollected: Number(paymentRevenue?.gst_collected || 0),
+          totalBaseRecharges: Number(paymentRevenue?.base_revenue || 0),
+          pendingWithdrawalsCount: Number(payoutStats?.pending_count || 0),
+          pendingWithdrawalsAmount: Number(payoutStats?.pending_amount || 0),
+          paidMuhuratCount: Number(muhuratStats?.paid_count || 0),
+          paidMuhuratAmount: Number(muhuratStats?.paid_amount || 0),
           revenueTrend: revenueTrend || [],
           recentUsers: recentUsers || [],
           recentConsultations: recentConsultations || [],
@@ -243,11 +285,17 @@ export class AdminController {
                app.certificate_names AS application_certificate_names,
                app.agreement_accepted, app.agreement_date, app.agreement_place,
                app.agreement_signature, app.agreement_signed_at,
+               pa.id AS payout_account_id,
+               pa.verification_status AS bank_verification_status,
+               pa.is_verified AS bank_is_verified,
+               pa.failure_reason AS bank_failure_reason,
+               pa.verification_provider AS bank_verification_provider,
                COALESCE(pa.bank_name, app.bank_name) AS bank_name,
                COALESCE(pa.account_holder_name, app.account_holder_name) AS account_holder_name,
-               COALESCE(pa.account_number, app.account_number) AS account_number,
+               COALESCE(pa.account_number_masked, pa.account_number, app.account_number) AS raw_account_number,
+               pa.account_number_last4,
                COALESCE(pa.ifsc_code, app.ifsc_code) AS ifsc_code,
-               COALESCE(pa.upi_id, app.upi_id) AS upi_id,
+               COALESCE(pa.upi_id, app.upi_id) AS raw_upi_id,
                GREATEST(
                  COALESCE(pe.total_earned, 0),
                  COALESCE((SELECT SUM(c.astrologer_earnings) FROM consultations c WHERE c.astrologer_id = u.id AND c.state = 'ENDED'), 0)
@@ -255,6 +303,7 @@ export class AdminController {
                COALESCE(pe.available_balance, 0) AS available_balance,
                COALESCE(pe.withdrawn_amount, 0) AS withdrawn_amount,
                COALESCE(pe.pending_payout_amount, 0) AS pending_payout_amount,
+               COALESCE((SELECT SUM(pr.amount) FROM payout_requests pr WHERE pr.provider_id = u.id AND pr.status IN ('FAILED', 'REJECTED')), 0) AS failed_withdrawals,
                COALESCE((SELECT SUM(c.platform_fee) FROM consultations c WHERE c.astrologer_id = u.id AND c.state = 'ENDED'), 0) AS platform_commission,
                COALESCE((SELECT SUM(c.total_amount) FROM consultations c WHERE c.astrologer_id = u.id AND c.state = 'ENDED'), 0) AS gross_revenue
         FROM users u
@@ -271,7 +320,8 @@ export class AdminController {
           LIMIT 1
         ) app ON true
         LEFT JOIN LATERAL (
-          SELECT bank_name, account_holder_name, account_number, ifsc_code, upi_id
+          SELECT id, bank_name, account_holder_name, account_number, account_number_masked, account_number_last4,
+                 ifsc_code, upi_id, is_verified, verification_status, verification_provider, failure_reason
           FROM payout_accounts
           WHERE provider_id = u.id
           ORDER BY is_primary DESC, created_at DESC
@@ -280,7 +330,31 @@ export class AdminController {
         WHERE u.status != 'deleted'
         ORDER BY ap.is_verified ASC, ap.created_at DESC
       `);
-      res.status(200).json({ success: true, data: astrologers || [] });
+
+      const sanitized = (astrologers || []).map((row: any) => {
+        const maskedAcc =
+          maskBankAccountNumber(row.raw_account_number) ||
+          (row.account_number_last4 ? `••••${row.account_number_last4}` : null);
+        const bankStatus = row.payout_account_id
+          ? row.bank_verification_status || (row.bank_is_verified ? 'verified' : 'verification_pending')
+          : row.raw_account_number
+          ? 'verification_pending'
+          : 'not_connected';
+
+        const { raw_account_number, raw_upi_id, aadhaar_number, pan_number, ...rest } = row;
+        return {
+          ...rest,
+          account_number_masked: maskedAcc,
+          account_number_last4: row.account_number_last4 || getLast4Digits(raw_account_number),
+          upi_id_masked: raw_upi_id ? maskSensitiveIdentifier(raw_upi_id, 6) : null,
+          aadhaar_masked: maskSensitiveIdentifier(aadhaar_number, 4),
+          pan_masked: maskSensitiveIdentifier(pan_number, 4),
+          bank_verification_status: bankStatus,
+          bank_is_verified: Boolean(row.bank_is_verified && bankStatus === 'verified'),
+        };
+      });
+
+      res.status(200).json({ success: true, data: sanitized });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
     }
@@ -352,9 +426,9 @@ export class AdminController {
         success: true,
         data: {
           total_earnings: totalEarned,
-          available_balance: Number(earnings?.available_balance || totalEarned),
-          withdrawn_amount: Number(earnings?.withdrawn_amount || 0),
-          pending_payout_amount: Number(earnings?.pending_payout_amount || 0),
+          available_balance: Number(earnings?.available_balance ?? 0),
+          withdrawn_amount: Number(earnings?.withdrawn_amount ?? 0),
+          pending_payout_amount: Number(earnings?.pending_payout_amount ?? 0),
           platform_commission: Number(consults?.[0]?.consult_platform_fee || 0),
           gross_revenue: Number(consults?.[0]?.consult_gross || 0),
         },
@@ -417,11 +491,32 @@ export class AdminController {
           [actualDeduct, id]
         );
 
-        // Record in payout_requests
+        const txUid = `WD-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        const bankRef = bankReference || `ADMIN_PAYOUT_${Date.now()}`;
+        const prRes = await client.query(
+          `INSERT INTO payout_requests (
+             provider_id, amount, status, admin_notes, bank_reference_id,
+             completed_at, processed_by, transaction_uid
+           )
+           VALUES ($1, $2, 'COMPLETED', $3, $4, NOW(), $5, $6)
+           RETURNING id`,
+          [id, actualDeduct, notes || 'Admin marked payout as done', bankRef, adminId, txUid]
+        );
+
         await client.query(
-          `INSERT INTO payout_requests (provider_id, amount, status, notes, bank_reference, processed_at)
-           VALUES ($1, $2, 'COMPLETED', $3, $4, NOW())`,
-          [id, actualDeduct, notes || 'Admin marked payout as done', bankReference || `ADMIN_PAYOUT_${Date.now()}`]
+          `INSERT INTO provider_wallet_transactions (
+             transaction_uid, provider_id, amount, type, balance_after, pending_after,
+             reference_type, reference_id, description, created_at
+           ) VALUES ($1, $2, $3, 'withdrawal_completed', $4, $5, 'payout_request', $6, $7, NOW())`,
+          [
+            `WDC-${txUid}`,
+            id,
+            actualDeduct,
+            Number(updateRes.rows[0]?.available_balance || 0),
+            Number(updateRes.rows[0]?.pending_payout_amount || 0),
+            prRes.rows[0]?.id || null,
+            notes || `Admin direct payout (${bankRef})`,
+          ]
         );
 
         // Audit log
@@ -828,6 +923,410 @@ export class AdminController {
       });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async listRecharges(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const limit = Math.min(200, Math.max(1, parseInt(req.query.limit as string, 10) || 100));
+      const offset = Math.max(0, parseInt(req.query.offset as string, 10) || 0);
+      const statusFilter = typeof req.query.status === 'string' && req.query.status.trim() && req.query.status !== 'all'
+        ? req.query.status.trim()
+        : null;
+      const purposeFilter = typeof req.query.purpose === 'string' && req.query.purpose.trim() && req.query.purpose !== 'all'
+        ? req.query.purpose.trim()
+        : null;
+
+      const params: any[] = [];
+      const conditions: string[] = [];
+      if (statusFilter) {
+        params.push(statusFilter);
+        conditions.push(`p.status::text = $${params.length}`);
+      }
+      if (purposeFilter) {
+        params.push(purposeFilter);
+        conditions.push(`COALESCE(p.purpose, 'wallet_topup') = $${params.length}`);
+      }
+      const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+      params.push(limit, offset);
+      const rows = await queryPostgres(
+        `SELECT p.id, p.user_id, p.order_id, p.payment_id, p.amount,
+                COALESCE(p.base_amount, p.amount) AS base_amount,
+                COALESCE(p.gst_amount, 0) AS gst_amount,
+                COALESCE(p.purpose, 'wallet_topup') AS purpose,
+                p.package_id, p.muhurat_order_id,
+                p.currency, p.status, p.gateway, p.gateway_status, p.description, p.created_at, p.updated_at,
+                u.email AS customer_email, u.phone AS customer_phone,
+                pr.full_name AS customer_name,
+                inv.invoice_number
+         FROM payments p
+         LEFT JOIN users u ON u.id = p.user_id
+         LEFT JOIN profiles pr ON pr.id = p.user_id
+         LEFT JOIN invoices inv ON inv.reference_id = p.id AND inv.reference_type IN ('recharge', 'muhurat')
+         ${whereSql}
+         ORDER BY p.created_at DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      );
+
+      const summary = await queryPostgresSingle(
+        `SELECT
+           COUNT(*)::int AS total_count,
+           COUNT(*) FILTER (WHERE status = 'paid')::int AS paid_count,
+           COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_count,
+           COUNT(*) FILTER (WHERE status IN ('failed', 'refunded'))::int AS failed_or_refunded_count,
+           COALESCE(SUM(COALESCE(base_amount, amount)) FILTER (WHERE status = 'paid'), 0) AS total_base_amount,
+           COALESCE(SUM(COALESCE(gst_amount, 0)) FILTER (WHERE status = 'paid'), 0) AS total_gst_amount,
+           COALESCE(SUM(amount) FILTER (WHERE status = 'paid'), 0) AS total_gross_amount
+         FROM payments`
+      );
+
+      res.status(200).json({
+        success: true,
+        data: (rows || []).map((r: any) => ({
+          ...r,
+          amount: Number(r.amount),
+          base_amount: Number(r.base_amount),
+          gst_amount: Number(r.gst_amount),
+        })),
+        summary: {
+          totalCount: Number(summary?.total_count || 0),
+          paidCount: Number(summary?.paid_count || 0),
+          pendingCount: Number(summary?.pending_count || 0),
+          failedOrRefundedCount: Number(summary?.failed_or_refunded_count || 0),
+          totalBaseAmount: Number(summary?.total_base_amount || 0),
+          totalGstAmount: Number(summary?.total_gst_amount || 0),
+          totalGrossAmount: Number(summary?.total_gross_amount || 0),
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async listConsultations(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const limit = Math.min(200, Math.max(1, parseInt(req.query.limit as string, 10) || 100));
+      const rows = await queryPostgres(
+        `SELECT c.*,
+                cp.full_name AS customer_name, u.phone AS customer_phone,
+                ap.display_name AS astrologer_name
+         FROM consultations c
+         LEFT JOIN users u ON u.id = c.user_id
+         LEFT JOIN profiles cp ON cp.id = c.user_id
+         LEFT JOIN astrologer_profiles ap ON ap.id = c.astrologer_id
+         ORDER BY c.created_at DESC
+         LIMIT $1`,
+        [limit]
+      );
+      res.status(200).json({ success: true, data: rows || [] });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async listMuhuratServices(_req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const rows = await queryPostgres(
+        'SELECT * FROM muhurat_services ORDER BY display_order ASC, name ASC'
+      );
+      res.status(200).json({
+        success: true,
+        data: (rows || []).map((r: any) => ({ ...r, fixed_price: Number(r.fixed_price) })),
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async updateMuhuratService(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const { fixedPrice, name, teluguName, description, isActive } = req.body || {};
+
+      if (fixedPrice !== undefined && (isNaN(Number(fixedPrice)) || Number(fixedPrice) <= 0)) {
+        res.status(400).json({ success: false, error: 'fixedPrice must be a positive number' });
+        return;
+      }
+
+      const updated = await queryPostgresSingle(
+        `UPDATE muhurat_services
+         SET fixed_price = COALESCE($1, fixed_price),
+             name = COALESCE($2, name),
+             telugu_name = COALESCE($3, telugu_name),
+             description = COALESCE($4, description),
+             is_active = COALESCE($5, is_active),
+             updated_at = NOW()
+         WHERE id = $6
+         RETURNING *`,
+        [
+          fixedPrice !== undefined ? Number(fixedPrice) : null,
+          name || null,
+          teluguName || null,
+          description !== undefined ? description : null,
+          typeof isActive === 'boolean' ? isActive : null,
+          id,
+        ]
+      );
+
+      if (!updated) {
+        res.status(404).json({ success: false, error: 'Muhurat service not found' });
+        return;
+      }
+
+      res.status(200).json({ success: true, data: { ...updated, fixed_price: Number(updated.fixed_price) } });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async listMuhuratBookings(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const limit = Math.min(200, Math.max(1, parseInt(req.query.limit as string, 10) || 100));
+      const rows = await queryPostgres(
+        `SELECT mo.*,
+                ms.name AS service_name,
+                ms.telugu_name AS service_telugu_name,
+                ms.fixed_price AS service_fixed_price,
+                ms.icon AS service_icon,
+                COALESCE(mo.customer_name, p.full_name) AS customer_display_name,
+                COALESCE(mo.customer_phone, u.phone) AS customer_contact_phone,
+                COALESCE(mo.customer_email, u.email) AS customer_contact_email,
+                ap.display_name AS astrologer_name
+         FROM muhurat_orders mo
+         LEFT JOIN muhurat_services ms ON ms.id = mo.service_id OR ms.slug = mo.event_type
+         LEFT JOIN users u ON u.id = mo.user_id
+         LEFT JOIN profiles p ON p.id = mo.user_id
+         LEFT JOIN astrologer_profiles ap ON ap.id = mo.astrologer_id
+         ORDER BY mo.created_at DESC
+         LIMIT $1`,
+        [limit]
+      );
+
+      res.status(200).json({
+        success: true,
+        data: (rows || []).map((r: any) => ({
+          ...r,
+          amount: Number(r.amount),
+          telugu_name: r.telugu_name || r.service_telugu_name || null,
+        })),
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async updateMuhuratBooking(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const { status, astrologerId, reportUrl, notes } = req.body || {};
+
+      const updated = await queryPostgresSingle(
+        `UPDATE muhurat_orders
+         SET status = COALESCE($1, status),
+             astrologer_id = COALESCE($2, astrologer_id),
+             report_url = COALESCE($3, report_url),
+             notes = COALESCE($4, notes),
+             updated_at = NOW()
+         WHERE id = $5
+         RETURNING *`,
+        [status || null, astrologerId || null, reportUrl || null, notes !== undefined ? notes : null, id]
+      );
+
+      if (!updated) {
+        res.status(404).json({ success: false, error: 'Muhurat booking not found' });
+        return;
+      }
+
+      res.status(200).json({ success: true, data: updated });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async listBankAccounts(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const rows = await queryPostgres(
+        `SELECT pa.*,
+                ap.display_name AS provider_name,
+                u.email AS provider_email,
+                u.phone AS provider_phone
+         FROM payout_accounts pa
+         LEFT JOIN users u ON u.id = pa.provider_id
+         LEFT JOIN astrologer_profiles ap ON ap.id = pa.provider_id
+         ORDER BY pa.updated_at DESC
+         LIMIT 200`
+      );
+      res.status(200).json({
+        success: true,
+        data: (rows || []).map((r: any) => ({
+          ...serializeMaskedPayoutAccount(r),
+          provider_name: r.provider_name || r.account_holder_name,
+          provider_email: r.provider_email || null,
+          provider_phone: r.provider_phone || null,
+        })),
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async verifyBankAccount(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const { status, reason } = req.body || {};
+      const normalized = String(status || '').toLowerCase();
+      if (!['verified', 'verification_failed', 'verification_pending'].includes(normalized)) {
+        res.status(400).json({
+          success: false,
+          error: 'status must be verified, verification_failed, or verification_pending',
+        });
+        return;
+      }
+
+      const isVerified = normalized === 'verified';
+      const updated = await queryPostgresSingle(
+        `UPDATE payout_accounts
+         SET is_verified = $1::boolean,
+             verification_status = $2::varchar,
+             verification_provider = COALESCE(verification_provider, 'admin'),
+             failure_reason = CASE
+               WHEN $2::varchar = 'verification_failed' THEN COALESCE($3::text, 'Verification rejected by admin')
+               WHEN $2::varchar = 'verified' THEN NULL
+               ELSE failure_reason
+             END,
+             verified_at = CASE WHEN $1::boolean THEN NOW() ELSE NULL END,
+             updated_at = NOW()
+         WHERE id = $4::uuid
+         RETURNING *`,
+        [isVerified, normalized, reason || null, id]
+      );
+
+      if (!updated) {
+        res.status(404).json({ success: false, error: 'Bank account not found' });
+        return;
+      }
+
+      await queryPostgres(
+        `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
+         VALUES ($1, 'admin_verify_bank_account', 'payout_account', $2, $3)`,
+        [req.user?.userId, id, JSON.stringify({ status: normalized, reason: reason || null })]
+      ).catch(() => {});
+
+      res.status(200).json({
+        success: true,
+        message: `Bank account marked as ${normalized}`,
+        data: serializeMaskedPayoutAccount(updated),
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async listPayoutRequests(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const statusFilter = typeof req.query.status === 'string' && req.query.status.trim() && req.query.status !== 'all'
+        ? req.query.status.trim().toUpperCase()
+        : null;
+
+      const params: any[] = [];
+      let whereSql = '';
+      if (statusFilter) {
+        params.push(statusFilter);
+        whereSql = 'WHERE pr.status::text = $1';
+      }
+
+      const [requests, summary] = await Promise.all([
+        queryPostgres(
+          `SELECT pr.*,
+                  ap.display_name AS provider_name,
+                  u.email AS provider_email,
+                  u.phone AS provider_phone,
+                  pe.total_earned AS provider_total_earned,
+                  pe.available_balance AS provider_available_balance,
+                  pe.pending_payout_amount AS provider_pending_payout_amount,
+                  pe.withdrawn_amount AS provider_withdrawn_amount,
+                  pa.bank_name,
+                  pa.account_holder_name,
+                  pa.account_number_masked,
+                  pa.account_number_last4,
+                  pa.ifsc_code,
+                  pa.verification_status AS bank_verification_status,
+                  pa.is_verified AS bank_is_verified
+           FROM payout_requests pr
+           LEFT JOIN users u ON u.id = pr.provider_id
+           LEFT JOIN astrologer_profiles ap ON ap.id = pr.provider_id
+           LEFT JOIN provider_earnings pe ON pe.provider_id = pr.provider_id
+           LEFT JOIN payout_accounts pa ON pa.id = pr.payout_account_id
+           ${whereSql}
+           ORDER BY pr.created_at DESC
+           LIMIT 200`,
+          params
+        ),
+        queryPostgresSingle(
+          `SELECT
+             COALESCE(SUM(amount) FILTER (WHERE status IN ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING')), 0) AS processing_total,
+             COALESCE(SUM(amount) FILTER (WHERE status = 'COMPLETED'), 0) AS completed_total,
+             COALESCE(SUM(amount) FILTER (WHERE status IN ('FAILED', 'REJECTED')), 0) AS failed_total,
+             COUNT(*) FILTER (WHERE status IN ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING'))::int AS pending_count,
+             COUNT(*) FILTER (WHERE status = 'COMPLETED')::int AS completed_count,
+             COUNT(*) FILTER (WHERE status IN ('FAILED', 'REJECTED'))::int AS failed_count
+           FROM payout_requests`
+        ),
+      ]);
+
+      res.status(200).json({
+        success: true,
+        data: (requests || []).map((r: any) => ({
+          ...r,
+          amount: Number(r.amount),
+          provider_total_earned: Number(r.provider_total_earned || 0),
+          provider_available_balance: Number(r.provider_available_balance || 0),
+          provider_pending_payout_amount: Number(r.provider_pending_payout_amount || 0),
+          provider_withdrawn_amount: Number(r.provider_withdrawn_amount || 0),
+        })),
+        summary: {
+          processingTotal: Number(summary?.processing_total || 0),
+          completedTotal: Number(summary?.completed_total || 0),
+          failedTotal: Number(summary?.failed_total || 0),
+          pendingCount: Number(summary?.pending_count || 0),
+          completedCount: Number(summary?.completed_count || 0),
+          failedCount: Number(summary?.failed_count || 0),
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async processPayoutRequest(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const adminId = req.user?.userId;
+      const { id } = req.params;
+      const { action, notes, bankReference } = req.body || {};
+
+      if (!action) {
+        res.status(400).json({
+          success: false,
+          error: 'action is required (APPROVE, PROCESSING, COMPLETE, FAIL, REJECT)',
+        });
+        return;
+      }
+
+      await queryPostgres(
+        'SELECT process_payout_approval($1, $2, $3, $4, $5)',
+        [id, adminId, String(action).toUpperCase(), notes || null, bankReference || null]
+      );
+
+      const updated = await queryPostgresSingle('SELECT * FROM payout_requests WHERE id = $1', [id]);
+      res.status(200).json({
+        success: true,
+        message: `Withdrawal request updated to ${updated?.status || action}`,
+        data: updated,
+      });
+    } catch (err) {
+      res.status(400).json({ success: false, error: (err as Error).message });
     }
   }
 }

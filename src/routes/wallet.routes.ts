@@ -4,6 +4,7 @@ import { authenticate } from '../middleware/auth.middleware.js';
 
 const router = Router();
 
+router.get('/packages', WalletController.getPackages);
 router.get('/', authenticate, WalletController.getWallet);
 router.get('/transactions', authenticate, WalletController.getTransactions);
 
