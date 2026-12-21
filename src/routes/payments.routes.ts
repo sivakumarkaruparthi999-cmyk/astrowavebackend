@@ -21,6 +21,8 @@ router.post('/webhook/razorpay', PaymentsController.webhook);
 
 router.get('/history', authenticate, validatePagination, PaymentsController.getHistory);
 router.get('/receipt/:id', authenticate, PaymentsController.getReceipt);
+router.post('/reconcile/:orderId', authenticate, PaymentsController.reconcileOrder);
+router.post('/reconcile', authenticate, PaymentsController.reconcileOrder);
 router.post(
   '/refund',
   authenticate,

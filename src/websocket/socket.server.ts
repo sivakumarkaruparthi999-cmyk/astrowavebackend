@@ -110,14 +110,28 @@ export function initSocketServer(io: SocketIOServer) {
         }
       }
 
-      // If astrologer, respect their database online status rather than forcing online
+      // If astrologer, track live socket count & respect persisted online status
       if (userRole === 'astrologer') {
+        const roomCount = io.sockets.adapter.rooms.get(`user_${userId}`)?.size || 1;
         queryPostgresSingle(
-          'SELECT is_online FROM astrologer_profiles WHERE id = $1',
-          [userId]
+          `UPDATE astrologer_profiles
+           SET active_socket_count = $1,
+               last_heartbeat_at = NOW(),
+               availability_state = CASE
+                 WHEN is_busy THEN 'BUSY'
+                 WHEN is_online THEN 'ONLINE'
+                 ELSE COALESCE(NULLIF(availability_state, ''), 'OFFLINE')
+               END
+           WHERE id = $2
+           RETURNING is_online, availability_state`,
+          [roomCount, userId]
         ).then((prof) => {
           if (prof?.is_online) {
-            io.emit('astrologer_presence_changed', { astrologerId: userId, isOnline: true });
+            io.emit('astrologer_presence_changed', {
+              astrologerId: userId,
+              isOnline: true,
+              availabilityState: prof.availability_state || 'ONLINE',
+            });
           }
         }).catch((e) => console.error('Error checking astrologer status:', e));
       }
@@ -180,12 +194,26 @@ export function initSocketServer(io: SocketIOServer) {
         socket.join(`user_${authUserId}`);
         socket.join(`role_${authRole}`);
         if (authRole === 'astrologer') {
+          const roomCount = io.sockets.adapter.rooms.get(`user_${authUserId}`)?.size || 1;
           queryPostgresSingle(
-            'SELECT is_online FROM astrologer_profiles WHERE id = $1',
-            [authUserId]
+            `UPDATE astrologer_profiles
+             SET active_socket_count = $1,
+                 last_heartbeat_at = NOW(),
+                 availability_state = CASE
+                   WHEN is_busy THEN 'BUSY'
+                   WHEN is_online THEN 'ONLINE'
+                   ELSE COALESCE(NULLIF(availability_state, ''), 'OFFLINE')
+                 END
+             WHERE id = $2
+             RETURNING is_online, availability_state`,
+            [roomCount, authUserId]
           ).then((prof) => {
             if (prof?.is_online) {
-              io.emit('astrologer_presence_changed', { astrologerId: authUserId, isOnline: true });
+              io.emit('astrologer_presence_changed', {
+                astrologerId: authUserId,
+                isOnline: true,
+                availabilityState: prof.availability_state || 'ONLINE',
+              });
             }
           }).catch((e) => console.error('Error checking astrologer status on reauthenticate:', e));
         }
@@ -999,6 +1027,30 @@ export function initSocketServer(io: SocketIOServer) {
       }
     });
 
+    // Astrologer live heartbeat over WebSocket
+    socket.on('astrologer_heartbeat', async (_data, callback) => {
+      const activeUserId = socket.userId || userId;
+      const activeRole = socket.userRole || userRole;
+      if (!activeUserId || activeRole !== 'astrologer') {
+        if (callback) callback({ success: false, error: 'Forbidden' });
+        return;
+      }
+      try {
+        const roomCount = Math.max(1, io.sockets.adapter.rooms.get(`user_${activeUserId}`)?.size || 1);
+        await queryPostgres(
+          `UPDATE astrologer_profiles
+           SET last_heartbeat_at = NOW(),
+               active_socket_count = $1,
+               updated_at = NOW()
+           WHERE id = $2`,
+          [roomCount, activeUserId]
+        );
+        if (callback) callback({ success: true, timestamp: new Date().toISOString() });
+      } catch (err) {
+        if (callback) callback({ success: false, error: (err as Error).message });
+      }
+    });
+
     // 2. Call Accept & Peer Ready Signaling
     socket.on('call_accept', async (data) => {
       const { consultationId, sessionId } = data || {};
@@ -1008,6 +1060,9 @@ export function initSocketServer(io: SocketIOServer) {
         notifySenderIfEnded(consultationId);
         return;
       }
+
+      // Join consultation room immediately on accept so early WebRTC offers never miss before call page mounts
+      socket.join(`consultation_${consultationId}`);
 
       await CallsService.logCallSession({
         consultationId,
@@ -1258,15 +1313,86 @@ export function initSocketServer(io: SocketIOServer) {
       }
     };
 
+    socket.on('call_timeout', async (data) => {
+      try {
+        const { consultationId, sessionId, reason = 'no_answer_timeout' } = data || {};
+        const activeUserId = socket.userId || userId;
+        const consultation = await validateCallParticipant(consultationId, activeUserId);
+        if (!consultation) return;
+
+        // Only mark as missed/timed-out if consultation has not become billable/active
+        const updated = await queryPostgresSingle(
+          `UPDATE consultations
+           SET state = 'ENDED',
+               end_time = NOW(),
+               total_duration_seconds = 0,
+               duration_seconds = 0,
+               total_amount = 0.00,
+               platform_fee = 0.00,
+               astrologer_earnings = 0.00,
+               call_failure_reason = 'NO_ANSWER_TIMEOUT',
+               missed_at = NOW(),
+               missed_by = $2,
+               updated_at = NOW()
+           WHERE id = $1 AND state IN ('REQUESTED', 'ACCEPTED') AND astrologer_joined_at IS NULL
+           RETURNING id`,
+          [consultationId, consultation.astrologer_id]
+        );
+
+        if (!updated) return;
+
+        markConsultationEnded(consultationId);
+        await queryPostgres('UPDATE astrologer_profiles SET is_busy = false WHERE id = $1', [consultation.astrologer_id]);
+
+        const timeoutPayload = {
+          consultationId,
+          sessionId,
+          reason,
+          status: 'ENDED',
+          failureReason: 'NO_ANSWER_TIMEOUT',
+          timestamp: new Date().toISOString(),
+        };
+        io.to(`consultation_${consultationId}`)
+          .to(`user_${consultation.user_id}`)
+          .to(`user_${consultation.astrologer_id}`)
+          .emit('call_missed', timeoutPayload);
+        io.to(`consultation_${consultationId}`)
+          .to(`user_${consultation.user_id}`)
+          .to(`user_${consultation.astrologer_id}`)
+          .emit('call_ended', timeoutPayload);
+        io.to(`consultation_${consultationId}`)
+          .to(`user_${consultation.user_id}`)
+          .to(`user_${consultation.astrologer_id}`)
+          .emit('consultation_ended', timeoutPayload);
+
+        CallsService.logCallSession({
+          consultationId,
+          sessionId,
+          userId: consultation.user_id,
+          astrologerId: consultation.astrologer_id,
+          status: 'missed',
+          durationSeconds: 0,
+          event: 'call_timeout',
+          metadata: { reason },
+        }).catch(() => {});
+      } catch (err) {
+        console.error('[Socket.IO] Error handling call_timeout:', err);
+      }
+    });
+
     socket.on('call_end', handleCallEnd);
     socket.on('call_ended', handleCallEnd);
 
-    // Disconnect handling: keep persisted database is_online status intact so
-    // server restarts, mobile backgrounding, page reloads, or transient reconnects
-    // do not force astrologers offline unexpectedly. Availability is controlled explicitly
-    // by the astrologer's Go Online / Go Offline toggle or admin action.
     socket.on('disconnect', (reason) => {
       const disconnectedUserId = socket.userId || userId;
+      const disconnectedRole = socket.userRole || userRole;
+      if (disconnectedUserId && disconnectedRole === 'astrologer') {
+        const remainingSockets = io.sockets.adapter.rooms.get(`user_${disconnectedUserId}`)?.size || 0;
+        queryPostgres(
+          `UPDATE astrologer_profiles SET active_socket_count = $1, updated_at = NOW() WHERE id = $2`,
+          [remainingSockets, disconnectedUserId]
+        ).catch(() => {});
+      }
       console.log(`[Socket.IO] Socket ${socket.id} (user ${disconnectedUserId}) disconnected. Reason: ${reason}`);
     });
   });

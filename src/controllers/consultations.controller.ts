@@ -203,7 +203,10 @@ export class ConsultationsController {
 
       // Check astrologer rate & availability
       const astrologer = await queryPostgresSingle(
-        'SELECT id, display_name, per_minute_rate, call_per_minute_rate, hourly_rate, is_online, is_busy, is_chat_enabled, is_call_enabled FROM astrologer_profiles WHERE id = $1',
+        `SELECT id, display_name, per_minute_rate, call_per_minute_rate, hourly_rate,
+                is_online, is_busy, availability_state, last_heartbeat_at, active_socket_count,
+                is_chat_enabled, is_call_enabled
+         FROM astrologer_profiles WHERE id = $1`,
         [astrologerId]
       );
 
@@ -228,12 +231,74 @@ export class ConsultationsController {
         return;
       }
 
-      if ((type === 'call' || type === 'video') && astrologer.is_online === false && !astrologer.is_busy) {
-        res.status(400).json({
-          success: false,
-          error: 'Astrologer is currently offline and cannot receive calls right now.',
-        });
-        return;
+      if (type === 'call' || type === 'video') {
+        const io = getSocketServer();
+        const liveSockets = io?.sockets?.adapter?.rooms?.get(`user_${astrologerId}`)?.size ?? 0;
+        const dbSockets = Number(astrologer.active_socket_count || 0);
+        const timeoutSeconds = Math.max(15, Number(process.env.ASTROLOGER_OFFLINE_TIMEOUT_SECONDS || 120));
+        const heartbeatAgeSec = astrologer.last_heartbeat_at
+          ? (Date.now() - new Date(astrologer.last_heartbeat_at).getTime()) / 1000
+          : null;
+        const isStaleOffline =
+          astrologer.is_online &&
+          !astrologer.is_busy &&
+          liveSockets <= 0 &&
+          dbSockets <= 0 &&
+          heartbeatAgeSec !== null &&
+          heartbeatAgeSec > timeoutSeconds;
+
+        if (isStaleOffline) {
+          await queryPostgres(
+            `UPDATE astrologer_profiles
+             SET is_online = false, is_busy = false, availability_state = 'OFFLINE', active_socket_count = 0, updated_at = NOW()
+             WHERE id = $1`,
+            [astrologerId]
+          );
+          if (io) {
+            io.emit('astrologer_status_changed', {
+              astrologerId,
+              isOnline: false,
+              isBusy: false,
+              availabilityState: 'OFFLINE',
+            });
+          }
+        }
+
+        const effectivelyOffline =
+          isStaleOffline ||
+          ((astrologer.is_online === false ||
+            astrologer.availability_state === 'OFFLINE' ||
+            astrologer.availability_state === 'UNAVAILABLE') &&
+            !astrologer.is_busy);
+
+        if (effectivelyOffline) {
+          const failureReason = isStaleOffline ? 'DEVICE_UNREACHABLE_OFFLINE' : 'ASTROLOGER_OFFLINE';
+          await queryPostgres(
+            `INSERT INTO consultations (
+               user_id, astrologer_id, type, state, rate_per_minute,
+               total_duration_seconds, duration_seconds, total_amount,
+               call_failure_reason, missed_at, missed_by, end_time
+             )
+             VALUES ($1, $2, $3, 'ENDED', $4, 0, 0, 0.00, $5, NOW(), $2, NOW())`,
+            [
+              userId,
+              astrologerId,
+              type,
+              Number(astrologer.call_per_minute_rate || astrologer.per_minute_rate || 25),
+              failureReason,
+            ]
+          ).catch(() => {});
+
+          res.status(400).json({
+            success: false,
+            code: 'ASTROLOGER_OFFLINE',
+            availabilityState: astrologer.availability_state === 'UNAVAILABLE' ? 'UNAVAILABLE' : 'OFFLINE',
+            error: isStaleOffline
+              ? 'Astrologer device appears switched off or unreachable right now. Please choose another astrologer or request a callback.'
+              : 'Astrologer is currently offline and cannot receive calls right now.',
+          });
+          return;
+        }
       }
 
       const chatRate = Number(astrologer.per_minute_rate);
@@ -1137,6 +1202,154 @@ export class ConsultationsController {
       }
 
       await ConsultationsController.getCustomerKundli(req, res);
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async requestCallback(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.userId;
+      if (!userId) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
+      const { astrologerId, consultationType = 'call', notes, preferredTime } = req.body || {};
+      if (!astrologerId) {
+        res.status(400).json({ success: false, error: 'astrologerId is required' });
+        return;
+      }
+
+      const [customer, astrologer] = await Promise.all([
+        queryPostgresSingle('SELECT u.phone, p.full_name FROM users u LEFT JOIN profiles p ON p.id = u.id WHERE u.id = $1', [userId]),
+        queryPostgresSingle('SELECT id, display_name FROM astrologer_profiles WHERE id = $1', [astrologerId]),
+      ]);
+
+      if (!astrologer) {
+        res.status(404).json({ success: false, error: 'Astrologer not found' });
+        return;
+      }
+
+      const inserted = await queryPostgresSingle(
+        `INSERT INTO callback_requests (
+           user_id, astrologer_id, channel, notes, status
+         )
+         VALUES ($1, $2, $3, $4, 'PENDING')
+         RETURNING *, channel AS consultation_type`,
+        [
+          userId,
+          astrologerId,
+          consultationType === 'video' ? 'video' : 'call',
+          preferredTime
+            ? `Preferred time: ${String(preferredTime).trim()}${notes ? ` • ${String(notes).trim()}` : ''}`
+            : notes
+            ? String(notes).trim()
+            : null,
+        ]
+      );
+
+      await queryPostgres(
+        `INSERT INTO notifications (user_id, title, body, type, data)
+         VALUES ($1, $2, $3, 'callback_request', $4)`,
+        [
+          astrologerId,
+          'New Callback Request',
+          `${customer?.full_name || 'A customer'} requested a callback while you were unavailable.`,
+          JSON.stringify({ callbackRequestId: inserted.id, link: '/dashboard' }),
+        ]
+      ).catch(() => {});
+
+      const io = getSocketServer();
+      if (io) {
+        io.to(`user_${astrologerId}`).emit('callback_request_created', {
+          callbackRequest: inserted,
+        });
+      }
+
+      res.status(201).json({
+        success: true,
+        message: 'Callback request sent to astrologer',
+        data: inserted,
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async listAstrologerCallbacks(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.userId;
+      if (!userId) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
+      const rows = await queryPostgres(
+        `SELECT cr.*,
+                cr.channel AS consultation_type,
+                p.full_name AS customer_name,
+                p.full_name AS profile_name,
+                u.phone AS customer_phone
+         FROM callback_requests cr
+         LEFT JOIN users u ON u.id = cr.user_id
+         LEFT JOIN profiles p ON p.id = cr.user_id
+         WHERE cr.astrologer_id = $1
+         ORDER BY cr.created_at DESC
+         LIMIT 50`,
+        [userId]
+      );
+      res.status(200).json({ success: true, data: rows || [] });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async updateCallbackStatus(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.userId;
+      const role = req.user?.role;
+      const { id } = req.params;
+      const { status } = req.body || {};
+
+      if (!userId) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
+      const statusMap: Record<string, string> = {
+        pending: 'PENDING',
+        scheduled: 'PENDING',
+        completed: 'CALLED_BACK',
+        called_back: 'CALLED_BACK',
+        done: 'CALLED_BACK',
+        cancelled: 'CANCELLED',
+        expired: 'EXPIRED',
+      };
+      const dbStatus = statusMap[String(status || '').trim().toLowerCase()];
+      if (!dbStatus) {
+        res.status(400).json({ success: false, error: 'Invalid callback status' });
+        return;
+      }
+
+      const existing = await queryPostgresSingle('SELECT * FROM callback_requests WHERE id = $1', [id]);
+      if (!existing) {
+        res.status(404).json({ success: false, error: 'Callback request not found' });
+        return;
+      }
+      const isAdmin = role === 'admin' || role === 'super_admin';
+      if (existing.astrologer_id !== userId && existing.user_id !== userId && !isAdmin) {
+        res.status(403).json({ success: false, error: 'Forbidden' });
+        return;
+      }
+
+      const updated = await queryPostgresSingle(
+        `UPDATE callback_requests
+         SET status = $1,
+             updated_at = NOW()
+         WHERE id = $2
+         RETURNING *, channel AS consultation_type`,
+        [dbStatus, id]
+      );
+
+      res.status(200).json({ success: true, data: updated });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
     }

@@ -33,10 +33,13 @@ router.put('/astrologers/:id/verify', adminOnly, validateUuidParam('id'), valida
 // Financial, Recharge GST, Bank Verification, Withdrawal & Muhurat Monitoring (Module 7)
 router.get('/recharges', financeAllowed, validatePagination, AdminController.listRecharges);
 router.get('/transactions', financeAllowed, validatePagination, AdminController.listRecharges);
+router.post('/payments/:id/reconcile', financeAllowed, AdminController.reconcilePayment);
+router.post('/payments/:id/refund', financeAllowed, AdminController.refundPayment);
 router.get('/consultations', validatePagination, AdminController.listConsultations);
 router.get('/muhurat/services', AdminController.listMuhuratServices);
 router.put('/muhurat/services/:id', adminOnly, validateUuidParam('id'), AdminController.updateMuhuratService);
 router.get('/muhurat/bookings', AdminController.listMuhuratBookings);
+router.get('/muhurat/bookings/:id/history', validateUuidParam('id'), AdminController.getMuhuratBookingHistory);
 router.put('/muhurat/bookings/:id', validateUuidParam('id'), AdminController.updateMuhuratBooking);
 router.get('/bank-accounts', financeAllowed, AdminController.listBankAccounts);
 router.put('/bank-accounts/:id/verify', financeAllowed, validateUuidParam('id'), AdminController.verifyBankAccount);

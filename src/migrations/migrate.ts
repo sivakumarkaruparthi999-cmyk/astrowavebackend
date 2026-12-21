@@ -61,6 +61,7 @@ export async function runMigrations(closePool: boolean = true) {
       '032_astrologer_25_percent_share.sql',
       '033_platform_upgrades_and_fixes.sql',
       '034_horoscope_and_kundli_fixes.sql',
+      '035_payment_call_muhurat_availability.sql',
     ];
 
     let appliedCount = 0;

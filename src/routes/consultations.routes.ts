@@ -17,6 +17,10 @@ router.post('/request', authenticate, validateBody(consultationCreateSchema), Co
 router.post('/:id/accept', authenticate, validateUuidParam('id'), ConsultationsController.accept);
 router.post('/:id/start', authenticate, validateUuidParam('id'), ConsultationsController.start);
 router.post('/:id/end', authenticate, validateUuidParam('id'), ConsultationsController.end);
+router.post('/callback-request', authenticate, ConsultationsController.requestCallback);
+router.get('/callbacks/me', authenticate, ConsultationsController.listAstrologerCallbacks);
+router.patch('/callbacks/:id', authenticate, validateUuidParam('id'), ConsultationsController.updateCallbackStatus);
+router.put('/callbacks/:id', authenticate, validateUuidParam('id'), ConsultationsController.updateCallbackStatus);
 router.post('/:id/recording', authenticate, validateUuidParam('id'), CallsController.saveRecording);
 router.get('/:id/recording', authenticate, validateUuidParam('id'), CallsController.getRecording);
 router.get('/history', authenticate, validatePagination, ConsultationsController.listUserHistory);

@@ -125,8 +125,10 @@ export async function autoRefundIfCapturedAtGateway(params: {
       await queryPostgres(
         `UPDATE payments
          SET status = 'refunded',
+             lifecycle_status = 'REFUNDED',
              gateway_status = 'auto_refunded_on_failure',
              payment_id = COALESCE($1, payment_id),
+             reconciled_at = NOW(),
              updated_at = NOW()
          WHERE id = $2 AND status != 'paid'`,
         [capturedPayment.id, paymentRow.id]
@@ -180,8 +182,10 @@ export async function autoRefundIfCapturedAtGateway(params: {
   await queryPostgres(
     `UPDATE payments
      SET status = 'failed',
+         lifecycle_status = 'FAILED',
          gateway_status = $1,
          payment_id = COALESCE($2, payment_id),
+         reconciled_at = NOW(),
          updated_at = NOW()
      WHERE id = $3 AND status != 'paid'`,
     [
@@ -258,7 +262,7 @@ export async function ensureGatewayPaymentCapturedIfAuthorized(params: {
 
   if (rzpPayment.status === 'failed') {
     await queryPostgres(
-      `UPDATE payments SET status = 'failed', gateway_status = 'failed', payment_id = $1, updated_at = NOW()
+      `UPDATE payments SET status = 'failed', lifecycle_status = 'FAILED', gateway_status = 'failed', payment_id = $1, updated_at = NOW()
        WHERE id = $2 AND status != 'paid'`,
       [gatewayPaymentId, paymentRow.id]
     );
@@ -267,7 +271,7 @@ export async function ensureGatewayPaymentCapturedIfAuthorized(params: {
 
   if (rzpPayment.status === 'refunded' || rzpPayment.refund_status === 'full') {
     await queryPostgres(
-      `UPDATE payments SET status = 'refunded', gateway_status = 'refunded', payment_id = $1, updated_at = NOW()
+      `UPDATE payments SET status = 'refunded', lifecycle_status = 'REFUNDED', gateway_status = 'refunded', payment_id = $1, updated_at = NOW()
        WHERE id = $2 AND status != 'paid'`,
       [gatewayPaymentId, paymentRow.id]
     );
@@ -293,5 +297,48 @@ export async function findCapturedPaymentForOrder(orderId: string): Promise<any 
   } catch (err) {
     console.warn('[Razorpay Reconcile] fetchPayments error:', err);
     return null;
+  }
+}
+
+/**
+ * Inspects Razorpay Orders API for either a captured payment OR a valid matching-amount
+ * authorized payment (and captures it safely) so delayed UPI/bank deductions are recovered.
+ */
+export async function findRecoverablePaymentForOrder(
+  orderId: string,
+  expectedAmountPaise: number,
+  currency = 'INR'
+): Promise<{ payment: any | null; failedReason?: string }> {
+  if (shouldSkipLiveGatewayCheck(orderId)) return { payment: null };
+  try {
+    const res = await razorpayClient.orders.fetchPayments(orderId);
+    const items = Array.isArray(res?.items) ? res.items : [];
+    const captured = items.find((p: any) => p && p.status === 'captured' && p.refund_status !== 'full');
+    if (captured) return { payment: captured };
+
+    const authorized = items.find(
+      (p: any) =>
+        p &&
+        p.status === 'authorized' &&
+        Math.abs(Number(p.amount) - expectedAmountPaise) <= 1 &&
+        !p.error_code
+    );
+    if (authorized) {
+      try {
+        const cap = await razorpayClient.payments.capture(authorized.id, expectedAmountPaise, currency);
+        return { payment: cap || { ...authorized, status: 'captured' } };
+      } catch (capErr) {
+        console.warn('[Razorpay Reconcile] delayed capture attempt warning:', capErr);
+      }
+    }
+
+    const failed = items.find((p: any) => p && p.status === 'failed');
+    if (failed) {
+      return { payment: null, failedReason: failed.error_description || failed.error_code || 'Payment failed at gateway' };
+    }
+    return { payment: null };
+  } catch (err) {
+    console.warn('[Razorpay Reconcile] findRecoverablePaymentForOrder error:', err);
+    return { payment: null };
   }
 }

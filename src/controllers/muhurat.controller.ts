@@ -4,6 +4,7 @@ import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { AstrologyEngineService } from '../services/astrology.service.js';
 import { PaymentsService } from '../services/payments.service.js';
 import { normalizeBirthTime24h } from '../utils/birth-time.js';
+import { getSocketServer } from '../websocket/socket.server.js';
 
 export class MuhuratController {
   static async listServices(_req: Request, res: Response): Promise<void> {
@@ -64,6 +65,8 @@ export class MuhuratController {
         eventName,
         startDate,
         endDate,
+        requestedTime,
+        astrologerId,
         place,
         latitude,
         longitude,
@@ -154,20 +157,50 @@ export class MuhuratController {
         [userId]
       );
 
+      let resolvedAstrologerId: string | null = null;
+      if (astrologerId && typeof astrologerId === 'string' && astrologerId.trim()) {
+        const selectedAstro = await queryPostgresSingle<{ id: string }>(
+          `SELECT u.id
+           FROM users u
+           JOIN astrologer_profiles ap ON ap.id = u.id
+           WHERE u.id::text = $1
+             AND u.role = 'astrologer'
+             AND u.status = 'active'
+             AND (
+               ap.is_verified = true
+               OR LOWER(COALESCE(ap.verification_status::text, '')) IN ('approved', 'verified')
+               OR u.is_verified = true
+             )
+           LIMIT 1`,
+          [astrologerId.trim()]
+        );
+        if (!selectedAstro) {
+          res.status(400).json({ success: false, error: 'Selected astrologer is unavailable or not verified' });
+          return;
+        }
+        resolvedAstrologerId = selectedAstro.id;
+      }
+
+      const cleanRequestedTime = requestedTime ? String(requestedTime).trim() : null;
+      const assignmentMode = resolvedAstrologerId ? 'CUSTOMER_SELECTED' : 'UNASSIGNED';
+
       const order = await queryPostgresSingle(
         `INSERT INTO muhurat_orders (
            user_id, service_id, event_type, event_name, telugu_name,
-           start_date, end_date, place, latitude, longitude, timezone, notes,
-           amount, status, payment_status,
+           start_date, end_date, requested_time, place, latitude, longitude, timezone, notes,
+           amount, status, payment_status, astrologer_id, assignment_mode,
+           assigned_by, assigned_at,
            customer_name, customer_phone, customer_email,
            birth_date, birth_time, birth_place, details
          )
          VALUES (
            $1, $2, $3, $4, $5,
-           $6, $7, $8, $9, $10, $11, $12,
-           $13, 'pending_payment', 'pending',
-           $14, $15, $16,
-           $17, $18, $19, $20::jsonb
+           $6, $7, $8, $9, $10, $11, $12, $13,
+           $14, 'PAYMENT_PENDING', 'pending', $15, $16,
+           CASE WHEN $15::uuid IS NOT NULL THEN $1::uuid ELSE NULL END,
+           CASE WHEN $15::uuid IS NOT NULL THEN NOW() ELSE NULL END,
+           $17, $18, $19,
+           $20, $21, $22, $23::jsonb
          )
          RETURNING *`,
         [
@@ -178,12 +211,15 @@ export class MuhuratController {
           serviceRow.telugu_name,
           startDate,
           effectiveEndDate,
+          cleanRequestedTime,
           String(place || '').trim(),
           latNum,
           lonNum,
           timezone || 'Asia/Kolkata',
           String(notes || '').trim(),
           authoritativePrice,
+          resolvedAstrologerId,
+          assignmentMode,
           String(customerName || userProfile?.full_name || '').trim() || null,
           String(customerPhone || userProfile?.phone || '').trim() || null,
           String(customerEmail || userProfile?.email || '').trim() || null,
@@ -193,6 +229,21 @@ export class MuhuratController {
           JSON.stringify(details && typeof details === 'object' ? details : {}),
         ]
       );
+
+      if (order?.id) {
+        await queryPostgres(
+          `INSERT INTO muhurat_booking_history (
+             order_id, previous_status, new_status, actor_id, actor_role, new_astrologer_id, notes
+           )
+           VALUES ($1, NULL, 'PAYMENT_PENDING', $2, 'customer', $3, $4)`,
+          [
+            order.id,
+            userId,
+            resolvedAstrologerId,
+            resolvedAstrologerId ? 'Booking created with customer-selected astrologer' : 'Booking created awaiting payment',
+          ]
+        ).catch(() => {});
+      }
 
       let paymentOrder: any = null;
       if (initiatePayment !== false && order?.id) {
@@ -233,10 +284,14 @@ export class MuhuratController {
                 ms.telugu_name AS service_telugu_name,
                 ms.fixed_price AS service_fixed_price,
                 ms.icon AS service_icon,
-                ap.display_name AS astrologer_name
+                ap.display_name AS astrologer_name,
+                ap.experience_years AS astrologer_experience,
+                ap.rating AS astrologer_rating,
+                astro_p.avatar_url AS astrologer_avatar
          FROM muhurat_orders mo
          LEFT JOIN muhurat_services ms ON ms.id = mo.service_id OR ms.slug = mo.event_type
          LEFT JOIN astrologer_profiles ap ON ap.id = mo.astrologer_id
+         LEFT JOIN profiles astro_p ON astro_p.id = mo.astrologer_id
          WHERE mo.user_id = $1
          ORDER BY mo.created_at DESC
          LIMIT $2 OFFSET $3`,
@@ -255,14 +310,50 @@ export class MuhuratController {
     }
   }
 
+  static async listAvailableAstrologers(_req: Request, res: Response): Promise<void> {
+    try {
+      const rows = await queryPostgres(
+        `SELECT u.id, ap.display_name, p.avatar_url, ap.experience_years,
+                ap.specializations, ap.languages, ap.rating, ap.total_reviews,
+                ap.is_online, ap.is_busy, ap.availability_state, ap.is_muhurat_eligible
+         FROM users u
+         JOIN astrologer_profiles ap ON ap.id = u.id
+         LEFT JOIN profiles p ON p.id = u.id
+         WHERE u.role = 'astrologer'
+           AND u.status = 'active'
+           AND (
+             ap.is_verified = true
+             OR LOWER(COALESCE(ap.verification_status::text, '')) IN ('approved', 'verified')
+             OR u.is_verified = true
+           )
+         ORDER BY ap.is_muhurat_eligible DESC, ap.is_online DESC, ap.rating DESC, ap.experience_years DESC`
+      );
+      res.status(200).json({
+        success: true,
+        data: (rows || []).map((a: any) => ({
+          ...a,
+          experience_years: Number(a.experience_years || 0),
+          rating: Number(a.rating || 5.0),
+          total_reviews: Number(a.total_reviews || 0),
+          languages: Array.isArray(a.languages) ? a.languages : [],
+          specializations: Array.isArray(a.specializations) ? a.specializations : [],
+          availability_state: a.is_busy ? 'BUSY' : a.is_online ? 'ONLINE' : (a.availability_state || 'OFFLINE'),
+        })),
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
   static async listAstrologerOrders(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const astrologerId = req.user?.userId;
-      const astro = await queryPostgresSingle<{ is_muhurat_eligible: boolean }>(
-        'SELECT is_muhurat_eligible FROM astrologer_profiles WHERE id = $1',
-        [astrologerId]
-      );
+      if (!astrologerId) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
 
+      // Strict vendor isolation: an astrologer must only see paid Muhurat bookings explicitly assigned to them
       const orders = await queryPostgres(
         `SELECT mo.*,
                 ms.name AS service_name,
@@ -275,10 +366,10 @@ export class MuhuratController {
          LEFT JOIN users u ON u.id = mo.user_id
          LEFT JOIN profiles p ON p.id = mo.user_id
          WHERE mo.payment_status = 'paid'
-           AND (mo.astrologer_id = $1 OR ($2::boolean = true AND mo.astrologer_id IS NULL))
+           AND mo.astrologer_id = $1
          ORDER BY mo.created_at DESC
-         LIMIT 50`,
-        [astrologerId, Boolean(astro?.is_muhurat_eligible)]
+         LIMIT 100`,
+        [astrologerId]
       );
 
       res.status(200).json({
@@ -288,6 +379,133 @@ export class MuhuratController {
           amount: Number(o.amount),
           telugu_name: o.telugu_name || o.service_telugu_name || null,
         })),
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async respondToOrder(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const astrologerId = req.user?.userId;
+      const role = req.user?.role;
+      const { id } = req.params;
+      const { action, reason, note } = req.body || {};
+
+      if (!astrologerId) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
+
+      const order = await queryPostgresSingle('SELECT * FROM muhurat_orders WHERE id = $1', [id]);
+      if (!order) {
+        res.status(404).json({ success: false, error: 'Muhurat booking not found' });
+        return;
+      }
+
+      const isAdmin = role === 'admin' || role === 'super_admin';
+      if (order.astrologer_id !== astrologerId && !isAdmin) {
+        res.status(403).json({ success: false, error: 'Forbidden: This Muhurat booking is not assigned to you' });
+        return;
+      }
+
+      if (order.payment_status !== 'paid') {
+        res.status(400).json({ success: false, error: 'Cannot respond to an unpaid booking' });
+        return;
+      }
+
+      const upperAction = String(action || '').trim().toUpperCase();
+      const currentStatus = String(order.status || '').toUpperCase();
+      let nextStatus = '';
+
+      if (upperAction === 'ACCEPT') {
+        if (!['ASSIGNED', 'CONFIRMED'].includes(currentStatus)) {
+          res.status(400).json({ success: false, error: `Cannot accept booking in status ${order.status}` });
+          return;
+        }
+        nextStatus = 'ACCEPTED';
+      } else if (upperAction === 'REJECT') {
+        if (!['ASSIGNED', 'CONFIRMED', 'ACCEPTED'].includes(currentStatus)) {
+          res.status(400).json({ success: false, error: `Cannot reject booking in status ${order.status}` });
+          return;
+        }
+        nextStatus = 'REJECTED';
+      } else if (upperAction === 'START') {
+        if (currentStatus !== 'ACCEPTED') {
+          res.status(400).json({ success: false, error: `Booking must be ACCEPTED before starting (current: ${order.status})` });
+          return;
+        }
+        nextStatus = 'IN_PROGRESS';
+      } else if (upperAction === 'COMPLETE') {
+        if (!['ACCEPTED', 'IN_PROGRESS'].includes(currentStatus)) {
+          res.status(400).json({ success: false, error: `Booking must be ACCEPTED or IN_PROGRESS to complete (current: ${order.status})` });
+          return;
+        }
+        nextStatus = 'COMPLETED';
+      } else {
+        res.status(400).json({ success: false, error: 'Invalid action. Use ACCEPT, REJECT, START, or COMPLETE.' });
+        return;
+      }
+
+      const cleanNote = String(reason || note || '').trim() || null;
+      const updated = await queryPostgresSingle(
+        `UPDATE muhurat_orders
+         SET status = $1::text,
+             vendor_response_at = CASE WHEN $1::text IN ('ACCEPTED', 'REJECTED') THEN NOW() ELSE vendor_response_at END,
+             vendor_rejection_reason = CASE WHEN $1::text = 'REJECTED' THEN COALESCE($2::text, 'Declined by astrologer') ELSE vendor_rejection_reason END,
+             notes = CASE WHEN $1::text != 'REJECTED' AND $2::text IS NOT NULL THEN $2::text ELSE notes END,
+             updated_at = NOW()
+         WHERE id = $3::uuid
+         RETURNING *`,
+        [nextStatus, cleanNote, id]
+      );
+
+      await queryPostgres(
+        `INSERT INTO muhurat_booking_history (
+           order_id, previous_status, new_status, actor_id, actor_role, previous_astrologer_id, new_astrologer_id, notes
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $6, $7)`,
+        [
+          id,
+          order.status,
+          nextStatus,
+          astrologerId,
+          role || 'astrologer',
+          order.astrologer_id,
+          cleanNote || `Vendor action: ${upperAction}`,
+        ]
+      ).catch(() => {});
+
+      const io = getSocketServer();
+      await queryPostgres(
+        `INSERT INTO notifications (user_id, title, body, type, data)
+         VALUES ($1, $2, $3, 'muhurat_booking_update', $4)`,
+        [
+          order.user_id,
+          `Muhurat Booking ${nextStatus.replace('_', ' ')}`,
+          nextStatus === 'REJECTED'
+            ? `Your ${order.event_name} booking needs astrologer reassignment. Our team will assign an expert shortly.`
+            : `Your ${order.event_name} booking is now ${nextStatus.replace('_', ' ')}.`,
+          JSON.stringify({ muhuratOrderId: id, status: nextStatus, link: '/bookings?tab=muhurat' }),
+        ]
+      ).catch(() => {});
+
+      if (io) {
+        io.to(`user_${order.user_id}`).emit('muhurat_booking_updated', {
+          muhuratOrderId: id,
+          status: nextStatus,
+        });
+        io.to('role_admin').to('role_super_admin').emit('muhurat_booking_updated', {
+          muhuratOrderId: id,
+          status: nextStatus,
+          astrologerId: order.astrologer_id,
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: `Booking marked as ${nextStatus}`,
+        data: { ...updated, amount: Number(updated.amount) },
       });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });

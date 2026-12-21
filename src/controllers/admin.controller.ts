@@ -5,6 +5,7 @@ import { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { disconnectUserSockets, getSocketServer } from '../websocket/socket.server.js';
 import { StorageService } from '../services/storage.service.js';
 import { WalletService } from '../services/wallet.service.js';
+import { PaymentsService } from '../services/payments.service.js';
 import {
   getLast4Digits,
   maskBankAccountNumber,
@@ -936,6 +937,7 @@ export class AdminController {
       const purposeFilter = typeof req.query.purpose === 'string' && req.query.purpose.trim() && req.query.purpose !== 'all'
         ? req.query.purpose.trim()
         : null;
+      const reconciliationFilter = typeof req.query.filter === 'string' ? req.query.filter.trim() : 'all';
 
       const params: any[] = [];
       const conditions: string[] = [];
@@ -947,6 +949,17 @@ export class AdminController {
         params.push(purposeFilter);
         conditions.push(`COALESCE(p.purpose, 'wallet_topup') = $${params.length}`);
       }
+      if (reconciliationFilter === 'uncredited_success') {
+        conditions.push(`(p.status = 'paid' OR p.lifecycle_status = 'SUCCESS') AND COALESCE(p.wallet_credited, false) = false AND COALESCE(p.purpose, 'wallet_topup') IN ('wallet_recharge', 'wallet_topup')`);
+      } else if (reconciliationFilter === 'duplicates') {
+        conditions.push(`p.duplicate_of_payment_id IS NOT NULL`);
+      } else if (reconciliationFilter === 'failed') {
+        conditions.push(`(p.status = 'failed' OR p.lifecycle_status = 'FAILED')`);
+      } else if (reconciliationFilter === 'refunded') {
+        conditions.push(`(p.status = 'refunded' OR p.lifecycle_status IN ('REFUND_PENDING', 'REFUNDED'))`);
+      } else if (reconciliationFilter === 'reconciliation_required') {
+        conditions.push(`p.lifecycle_status = 'RECONCILIATION_REQUIRED'`);
+      }
       const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
       params.push(limit, offset);
@@ -956,14 +969,25 @@ export class AdminController {
                 COALESCE(p.gst_amount, 0) AS gst_amount,
                 COALESCE(p.purpose, 'wallet_topup') AS purpose,
                 p.package_id, p.muhurat_order_id,
-                p.currency, p.status, p.gateway, p.gateway_status, p.description, p.created_at, p.updated_at,
+                p.currency, p.status, p.lifecycle_status, p.gateway, p.gateway_status,
+                p.wallet_credited, p.wallet_credited_at, p.credited_amount,
+                p.duplicate_of_payment_id, p.reconciliation_reason, p.reconciled_at,
+                p.description, p.created_at, p.updated_at,
                 u.email AS customer_email, u.phone AS customer_phone,
                 pr.full_name AS customer_name,
-                inv.invoice_number
+                inv.invoice_number,
+                rf.refund_status, rf.gateway_refund_id
          FROM payments p
          LEFT JOIN users u ON u.id = p.user_id
          LEFT JOIN profiles pr ON pr.id = p.user_id
          LEFT JOIN invoices inv ON inv.reference_id = p.id AND inv.reference_type IN ('recharge', 'muhurat')
+         LEFT JOIN LATERAL (
+           SELECT status AS refund_status, gateway_refund_id
+           FROM refunds r
+           WHERE r.payment_id = p.id
+           ORDER BY r.created_at DESC
+           LIMIT 1
+         ) rf ON true
          ${whereSql}
          ORDER BY p.created_at DESC
          LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -976,6 +1000,9 @@ export class AdminController {
            COUNT(*) FILTER (WHERE status = 'paid')::int AS paid_count,
            COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_count,
            COUNT(*) FILTER (WHERE status IN ('failed', 'refunded'))::int AS failed_or_refunded_count,
+           COUNT(*) FILTER (WHERE (status = 'paid' OR lifecycle_status = 'SUCCESS') AND COALESCE(wallet_credited, false) = false AND COALESCE(purpose, 'wallet_topup') IN ('wallet_recharge', 'wallet_topup'))::int AS uncredited_success_count,
+           COUNT(*) FILTER (WHERE duplicate_of_payment_id IS NOT NULL)::int AS duplicate_count,
+           COUNT(*) FILTER (WHERE lifecycle_status = 'RECONCILIATION_REQUIRED')::int AS reconciliation_required_count,
            COALESCE(SUM(COALESCE(base_amount, amount)) FILTER (WHERE status = 'paid'), 0) AS total_base_amount,
            COALESCE(SUM(COALESCE(gst_amount, 0)) FILTER (WHERE status = 'paid'), 0) AS total_gst_amount,
            COALESCE(SUM(amount) FILTER (WHERE status = 'paid'), 0) AS total_gross_amount
@@ -989,12 +1016,16 @@ export class AdminController {
           amount: Number(r.amount),
           base_amount: Number(r.base_amount),
           gst_amount: Number(r.gst_amount),
+          wallet_credited: Boolean(r.wallet_credited),
         })),
         summary: {
           totalCount: Number(summary?.total_count || 0),
           paidCount: Number(summary?.paid_count || 0),
           pendingCount: Number(summary?.pending_count || 0),
           failedOrRefundedCount: Number(summary?.failed_or_refunded_count || 0),
+          uncreditedSuccessCount: Number(summary?.uncredited_success_count || 0),
+          duplicateCount: Number(summary?.duplicate_count || 0),
+          reconciliationRequiredCount: Number(summary?.reconciliation_required_count || 0),
           totalBaseAmount: Number(summary?.total_base_amount || 0),
           totalGstAmount: Number(summary?.total_gst_amount || 0),
           totalGrossAmount: Number(summary?.total_gross_amount || 0),
@@ -1005,22 +1036,111 @@ export class AdminController {
     }
   }
 
+  static async reconcilePayment(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const result = await PaymentsService.reconcileOrder(id, req.user!.userId, req.user?.role);
+      res.status(200).json({
+        success: true,
+        message: result.message || 'Payment reconciliation completed',
+        data: result,
+      });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Reconciliation failed' });
+    }
+  }
+
+  static async refundPayment(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const { amount, reason, idempotencyKey } = req.body || {};
+      const result = await PaymentsService.processRefund({
+        paymentId: id,
+        amount: amount !== undefined ? Number(amount) : undefined,
+        reason: String(reason || 'Admin initiated refund').trim(),
+        processedBy: req.user?.userId,
+        idempotencyKey: idempotencyKey || `adm_ref_${id}_${Date.now()}`,
+      });
+      res.status(200).json({
+        success: true,
+        message: 'Refund processed successfully',
+        data: result,
+      });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'Refund failed' });
+    }
+  }
+
   static async listConsultations(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const limit = Math.min(200, Math.max(1, parseInt(req.query.limit as string, 10) || 100));
-      const rows = await queryPostgres(
-        `SELECT c.*,
-                cp.full_name AS customer_name, u.phone AS customer_phone,
-                ap.display_name AS astrologer_name
-         FROM consultations c
-         LEFT JOIN users u ON u.id = c.user_id
-         LEFT JOIN profiles cp ON cp.id = c.user_id
-         LEFT JOIN astrologer_profiles ap ON ap.id = c.astrologer_id
-         ORDER BY c.created_at DESC
-         LIMIT $1`,
-        [limit]
-      );
-      res.status(200).json({ success: true, data: rows || [] });
+      const [rows, failedCalls, missedCalls, vendorAvailability, callbackRequests] = await Promise.all([
+        queryPostgres(
+          `SELECT c.*,
+                  cp.full_name AS customer_name, u.phone AS customer_phone,
+                  ap.display_name AS astrologer_name
+           FROM consultations c
+           LEFT JOIN users u ON u.id = c.user_id
+           LEFT JOIN profiles cp ON cp.id = c.user_id
+           LEFT JOIN astrologer_profiles ap ON ap.id = c.astrologer_id
+           ORDER BY c.created_at DESC
+           LIMIT $1`,
+          [limit]
+        ),
+        queryPostgres(
+          `SELECT c.*, cp.full_name AS customer_name, u.phone AS customer_phone, ap.display_name AS astrologer_name
+           FROM consultations c
+           LEFT JOIN users u ON u.id = c.user_id
+           LEFT JOIN profiles cp ON cp.id = c.user_id
+           LEFT JOIN astrologer_profiles ap ON ap.id = c.astrologer_id
+           WHERE c.call_failure_reason IS NOT NULL
+           ORDER BY COALESCE(c.missed_at, c.created_at) DESC
+           LIMIT 100`
+        ).catch(() => []),
+        queryPostgres(
+          `SELECT c.*, cp.full_name AS customer_name, u.phone AS customer_phone, ap.display_name AS astrologer_name
+           FROM consultations c
+           LEFT JOIN users u ON u.id = c.user_id
+           LEFT JOIN profiles cp ON cp.id = c.user_id
+           LEFT JOIN astrologer_profiles ap ON ap.id = c.astrologer_id
+           WHERE c.missed_at IS NOT NULL OR c.call_failure_reason = 'NO_ANSWER_TIMEOUT'
+           ORDER BY COALESCE(c.missed_at, c.created_at) DESC
+           LIMIT 100`
+        ).catch(() => []),
+        queryPostgres(
+          `SELECT u.id, ap.display_name, u.phone, u.email,
+                  ap.is_online, ap.is_busy, ap.availability_state,
+                  ap.last_heartbeat_at, ap.active_socket_count,
+                  ap.is_call_enabled, ap.is_chat_enabled
+           FROM users u
+           JOIN astrologer_profiles ap ON ap.id = u.id
+           WHERE u.role = 'astrologer' AND u.status = 'active'
+           ORDER BY ap.is_online DESC, ap.last_heartbeat_at DESC NULLS LAST`
+        ).catch(() => []),
+        queryPostgres(
+          `SELECT cr.*, cr.channel AS consultation_type,
+                  cp.full_name AS customer_name, cp.full_name AS profile_name,
+                  u.phone AS customer_phone, u.phone AS user_phone,
+                  ap.display_name AS astrologer_name
+           FROM callback_requests cr
+           LEFT JOIN users u ON u.id = cr.user_id
+           LEFT JOIN profiles cp ON cp.id = cr.user_id
+           LEFT JOIN astrologer_profiles ap ON ap.id = cr.astrologer_id
+           ORDER BY cr.created_at DESC
+           LIMIT 100`
+        ).catch(() => []),
+      ]);
+
+      res.status(200).json({
+        success: true,
+        data: rows || [],
+        monitoring: {
+          failedCalls: failedCalls || [],
+          missedCalls: missedCalls || [],
+          vendorAvailability: vendorAvailability || [],
+          callbackRequests: callbackRequests || [],
+        },
+      });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
     }
@@ -1122,24 +1242,145 @@ export class AdminController {
       const { id } = req.params;
       const { status, astrologerId, reportUrl, notes } = req.body || {};
 
-      const updated = await queryPostgresSingle(
-        `UPDATE muhurat_orders
-         SET status = COALESCE($1, status),
-             astrologer_id = COALESCE($2, astrologer_id),
-             report_url = COALESCE($3, report_url),
-             notes = COALESCE($4, notes),
-             updated_at = NOW()
-         WHERE id = $5
-         RETURNING *`,
-        [status || null, astrologerId || null, reportUrl || null, notes !== undefined ? notes : null, id]
-      );
-
-      if (!updated) {
+      const existing = await queryPostgresSingle('SELECT * FROM muhurat_orders WHERE id = $1', [id]);
+      if (!existing) {
         res.status(404).json({ success: false, error: 'Muhurat booking not found' });
         return;
       }
 
-      res.status(200).json({ success: true, data: updated });
+      const VALID_STATUSES = [
+        'PAYMENT_PENDING',
+        'CONFIRMED',
+        'ASSIGNED',
+        'ACCEPTED',
+        'REJECTED',
+        'IN_PROGRESS',
+        'COMPLETED',
+        'CANCELLED',
+      ];
+      let nextStatus = status ? String(status).trim().toUpperCase() : null;
+      if (nextStatus && !VALID_STATUSES.includes(nextStatus)) {
+        res.status(400).json({ success: false, error: `Invalid Muhurat booking status: ${status}` });
+        return;
+      }
+
+      const targetAstrologerId =
+        astrologerId !== undefined ? (astrologerId ? String(astrologerId).trim() : null) : existing.astrologer_id;
+      const isAstroChanging = astrologerId !== undefined && targetAstrologerId !== existing.astrologer_id;
+
+      if (targetAstrologerId && !nextStatus) {
+        nextStatus = 'ASSIGNED';
+      }
+
+      const nextAssignmentMode = isAstroChanging
+        ? targetAstrologerId
+          ? existing.astrologer_id
+            ? 'ADMIN_REASSIGNED'
+            : 'ADMIN_ASSIGNED'
+          : 'UNASSIGNED'
+        : existing.assignment_mode || (targetAstrologerId ? 'ADMIN_ASSIGNED' : 'UNASSIGNED');
+
+      const updated = await queryPostgresSingle(
+        `UPDATE muhurat_orders
+         SET status = COALESCE($1::text, status),
+             astrologer_id = $2::uuid,
+             assignment_mode = $3::text,
+             assigned_by = CASE WHEN $4::boolean AND $2::uuid IS NOT NULL THEN $5::uuid ELSE assigned_by END,
+             assigned_at = CASE WHEN $4::boolean AND $2::uuid IS NOT NULL THEN NOW() ELSE assigned_at END,
+             vendor_rejection_reason = CASE WHEN $4::boolean AND $2::uuid IS NOT NULL THEN NULL ELSE vendor_rejection_reason END,
+             report_url = COALESCE($6::text, report_url),
+             notes = COALESCE($7::text, notes),
+             updated_at = NOW()
+         WHERE id = $8::uuid
+         RETURNING *`,
+        [
+          nextStatus,
+          targetAstrologerId || null,
+          nextAssignmentMode,
+          isAstroChanging,
+          req.user?.userId || null,
+          reportUrl || null,
+          notes !== undefined ? notes : null,
+          id,
+        ]
+      );
+
+      await queryPostgres(
+        `INSERT INTO muhurat_booking_history (
+           order_id, previous_status, new_status, previous_astrologer_id, new_astrologer_id, actor_id, actor_role, notes
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          id,
+          existing.status,
+          updated.status,
+          existing.astrologer_id || null,
+          targetAstrologerId || null,
+          req.user?.userId || null,
+          req.user?.role || 'admin',
+          isAstroChanging
+            ? targetAstrologerId
+              ? `${existing.astrologer_id ? 'Reassigned' : 'Assigned'} by admin`
+              : 'Unassigned by admin'
+            : `Updated status to ${updated.status}`,
+        ]
+      ).catch(() => {});
+
+      const io = getSocketServer();
+      if (isAstroChanging && targetAstrologerId && updated.payment_status === 'paid') {
+        await queryPostgres(
+          `INSERT INTO notifications (user_id, title, body, type, data)
+           VALUES ($1, $2, $3, 'muhurat_booking_assigned', $4)`,
+          [
+            targetAstrologerId,
+            'New Muhurat Booking Assigned',
+            `Admin assigned a ${updated.event_name || 'Muhurat'} booking (${id.slice(0, 8)}) to you. Open Muhurat Bookings to Accept or Decline.`,
+            JSON.stringify({ muhuratOrderId: id, link: '/consultations?tab=muhurat' }),
+          ]
+        ).catch(() => {});
+
+        if (io) {
+          io.to(`user_${targetAstrologerId}`).emit('muhurat_booking_assigned', {
+            muhuratOrderId: id,
+            serviceName: updated.event_name || 'Muhurat Booking',
+            status: updated.status,
+          });
+        }
+      }
+
+      if (io && existing.user_id) {
+        io.to(`user_${existing.user_id}`).emit('muhurat_booking_updated', {
+          muhuratOrderId: id,
+          status: updated.status,
+        });
+      }
+
+      res.status(200).json({ success: true, data: { ...updated, amount: Number(updated.amount) } });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async getMuhuratBookingHistory(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const rows = await queryPostgres(
+        `SELECT h.*,
+                h.previous_status AS from_status,
+                h.new_status AS to_status,
+                h.notes AS note,
+                h.actor_role AS changed_by_role,
+                COALESCE(p.full_name, u.email, 'System') AS changed_by_name,
+                ap.display_name AS astrologer_name
+         FROM muhurat_booking_history h
+         LEFT JOIN users u ON u.id = h.actor_id
+         LEFT JOIN profiles p ON p.id = h.actor_id
+         LEFT JOIN astrologer_profiles ap ON ap.id = h.new_astrologer_id
+         WHERE h.order_id = $1
+         ORDER BY h.created_at DESC`,
+        [id]
+      );
+      res.status(200).json({ success: true, data: rows || [] });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
     }

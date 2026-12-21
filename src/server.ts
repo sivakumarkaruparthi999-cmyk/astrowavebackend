@@ -6,6 +6,7 @@ import { connectMongo, checkDatabaseHealth, pgPool } from './config/db.js';
 import { closeRedis } from './config/redis.js';
 import { initSocketServer } from './websocket/socket.server.js';
 import { BillingService } from './services/billing.service.js';
+import { startAstrologerAvailabilitySweep, stopAstrologerAvailabilitySweep } from './controllers/astrologers.controller.js';
 import { setupProcessErrorHandlers } from './utils/error-monitor.js';
 import { logger } from './utils/logger.js';
 import dotenv from 'dotenv';
@@ -64,6 +65,7 @@ async function bootstrap() {
 
   // Initialize Socket handlers
   initSocketServer(io);
+  startAstrologerAvailabilitySweep();
 
   server.listen(PORT, '0.0.0.0', async () => {
     logger.info(`🚀 AstroWave Backend Server started on port ${PORT}`, {
@@ -99,6 +101,7 @@ async function bootstrap() {
     try {
       // 0. Stop billing scheduler
       BillingService.stopBillingScheduler();
+      stopAstrologerAvailabilitySweep();
 
       // 1. Stop Socket.IO from accepting new connections
       io.close(() => {

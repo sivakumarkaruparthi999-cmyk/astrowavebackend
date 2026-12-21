@@ -105,6 +105,27 @@ export class PaymentsController {
     }
   }
 
+  static async reconcileOrder(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.userId;
+      if (!userId) {
+        res.status(401).json({ success: false, error: 'Unauthorized' });
+        return;
+      }
+      const orderId = req.params.orderId || req.body?.orderId || req.body?.razorpay_order_id;
+      if (!orderId) {
+        res.status(400).json({ success: false, error: 'orderId is required' });
+        return;
+      }
+      const result = await PaymentsService.reconcileOrder(orderId, userId, req.user?.role);
+      res.status(200).json({ success: true, data: result });
+    } catch (err) {
+      const msg = (err as Error).message;
+      const code = msg.includes('Forbidden') ? 403 : msg.includes('not found') ? 404 : 400;
+      res.status(code).json({ success: false, error: msg });
+    }
+  }
+
   static async getReceipt(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const userId = req.user?.userId;

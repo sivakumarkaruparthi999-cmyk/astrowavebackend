@@ -353,7 +353,7 @@ test('M2.2: Booking all 10 Muhurat services ignores client price tampering and c
       assert.equal(custOrders.status, 200);
       const confirmed = custOrders.body.data.find((o: any) => o.id === body.data.id);
       assert.equal(confirmed.payment_status, 'paid');
-      assert.equal(confirmed.status, 'confirmed');
+      assert.equal(confirmed.status, 'CONFIRMED');
     }
   }
 });

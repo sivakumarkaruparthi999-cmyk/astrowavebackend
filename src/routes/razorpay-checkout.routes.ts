@@ -21,6 +21,8 @@ import {
   ensureGatewayPaymentCapturedIfAuthorized,
   findCapturedPaymentForOrder,
 } from '../utils/razorpay-reconcile.js';
+import { PaymentsService } from '../services/payments.service.js';
+import { getSocketServer } from '../websocket/socket.server.js';
 
 const router = Router();
 
@@ -259,9 +261,9 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
 
     const insertedPayment = await queryPostgresSingle<{ id: string }>(
       `INSERT INTO payments (
-        user_id, order_id, amount, base_amount, gst_amount, purpose, package_id, muhurat_order_id, tax_inclusive, currency, status, gateway, description
+        user_id, order_id, amount, base_amount, gst_amount, purpose, package_id, muhurat_order_id, tax_inclusive, currency, status, lifecycle_status, gateway, description
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', 'razorpay', $11)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', 'CREATED', 'razorpay', $11)
       ON CONFLICT (order_id) DO UPDATE SET updated_at = NOW()
       RETURNING id`,
       [
@@ -438,12 +440,14 @@ async function handleVerifyPayment(req: AuthenticatedRequest, res: Response): Pr
   let alreadyPaid = false;
 
   const client = await pgPool.connect();
+  let settlement: Awaited<ReturnType<typeof PaymentsService.settleVerifiedPaymentWithClient>> | null = null;
   try {
     await client.query('BEGIN');
 
     const lockedRes = await client.query<{
       id: string;
       status: string;
+      wallet_credited?: boolean | null;
       user_id: string;
       amount: number;
       base_amount: number | null;
@@ -452,13 +456,14 @@ async function handleVerifyPayment(req: AuthenticatedRequest, res: Response): Pr
       muhurat_order_id: string | null;
       currency: string;
       payment_id: string | null;
+      signature?: string | null;
     }>(
-      'SELECT id, status, user_id, amount, base_amount, gst_amount, purpose, muhurat_order_id, currency, payment_id FROM payments WHERE order_id = $1 FOR UPDATE',
+      'SELECT * FROM payments WHERE order_id = $1 FOR UPDATE',
       [razorpay_order_id]
     );
 
     const locked = lockedRes.rows[0];
-    if (!locked || locked.status === 'paid') {
+    if (!locked || (locked.status === 'paid' && (locked.wallet_credited || !isWalletRechargePurpose(locked.purpose)))) {
       alreadyPaid = true;
       await client.query('COMMIT');
       res.status(200).json({
@@ -470,67 +475,16 @@ async function handleVerifyPayment(req: AuthenticatedRequest, res: Response): Pr
       return;
     }
 
-    await client.query(
-      `UPDATE payments
-       SET payment_id = $1, signature = $2, status = 'paid', gateway_status = 'captured', updated_at = NOW()
-       WHERE id = $3`,
-      [razorpay_payment_id, razorpay_signature, locked.id]
-    );
+    settlement = await PaymentsService.settleVerifiedPaymentWithClient(client, {
+      lockedPayment: locked,
+      authoritativeOrderId: razorpay_order_id,
+      finalPaymentId: razorpay_payment_id,
+      signature: razorpay_signature,
+      reconciledBy: userId,
+    });
 
-    await client.query(
-      `UPDATE payment_attempts
-       SET status = 'successful', gateway_payment_id = $1, updated_at = NOW()
-       WHERE payment_id = $2`,
-      [razorpay_payment_id, locked.id]
-    );
-
-    const totalPaidAmount = Number(locked.amount);
-    const creditAmount = Number(locked.base_amount ?? totalPaidAmount);
-    const gstAmount = Number(locked.gst_amount ?? 0);
-    const pPurpose = String(locked.purpose || '').trim().toLowerCase();
-
-    if (pPurpose === 'muhurat_booking' && locked.muhurat_order_id) {
-      await client.query(
-        `UPDATE muhurat_orders
-         SET payment_status = 'paid', status = 'confirmed', payment_id = $1,
-             razorpay_order_id = $2, razorpay_payment_id = $3, paid_at = NOW(), updated_at = NOW()
-         WHERE id = $4`,
-        [locked.id, razorpay_order_id, razorpay_payment_id, locked.muhurat_order_id]
-      );
-      invoiceNumber = await recordWalletRechargeInvoiceWithClient(client, {
-        paymentId: locked.id,
-        userId: locked.user_id,
-        baseAmount: totalPaidAmount,
-        gstAmount: 0,
-        totalAmount: totalPaidAmount,
-        currency: locked.currency || 'INR',
-        referenceType: 'muhurat',
-      });
-      const wRes = await client.query('SELECT balance FROM wallets WHERE user_id = $1', [locked.user_id]);
-      settledBalance = wRes.rows[0] ? Number(wRes.rows[0].balance) : 0;
-    } else if (locked.user_id) {
-      const creditRes = await WalletService.creditWalletWithClient(
-        client,
-        locked.user_id,
-        creditAmount,
-        'wallet_recharge',
-        locked.id,
-        formatWalletCreditDescription(creditAmount, gstAmount, totalPaidAmount, razorpay_payment_id)
-      );
-      settledBalance = creditRes.balance;
-
-      if (gstAmount > 0 || isWalletRechargePurpose(pPurpose)) {
-        invoiceNumber = await recordWalletRechargeInvoiceWithClient(client, {
-          paymentId: locked.id,
-          userId: locked.user_id,
-          baseAmount: creditAmount,
-          gstAmount,
-          totalAmount: totalPaidAmount,
-          currency: locked.currency || 'INR',
-          referenceType: 'recharge',
-        });
-      }
-    }
+    settledBalance = settlement.newBalance;
+    invoiceNumber = settlement.invoiceNumber;
 
     await client.query('COMMIT');
   } catch (dbErr) {
@@ -546,6 +500,18 @@ async function handleVerifyPayment(req: AuthenticatedRequest, res: Response): Pr
 
   if (alreadyPaid) return;
 
+  if (settlement?.assignedMuhuratAstrologerId && settlement?.muhuratOrderId) {
+    try {
+      getSocketServer()
+        ?.to(`user_${settlement.assignedMuhuratAstrologerId}`)
+        .emit('muhurat_booking_assigned', {
+          muhuratOrderId: settlement.muhuratOrderId,
+          serviceName: settlement.muhuratEventName || 'Muhurat Booking',
+          status: 'ASSIGNED',
+        });
+    } catch {}
+  }
+
   const verifiedCreditAmount = Number(existingPayment.base_amount ?? existingPayment.amount);
   const verifiedGstAmount = Number(existingPayment.gst_amount ?? 0);
 
@@ -560,6 +526,7 @@ async function handleVerifyPayment(req: AuthenticatedRequest, res: Response): Pr
     gst_amount: verifiedGstAmount,
     total_amount: Number(existingPayment.amount),
     wallet_balance: settledBalance,
+    duplicate_of_payment_id: settlement?.duplicateOfPaymentId || null,
   });
 }
 
@@ -585,12 +552,17 @@ async function handleOrderStatus(req: AuthenticatedRequest, res: Response): Prom
     const existingPayment = await queryPostgresSingle<{
       order_id: string;
       status: string;
+      lifecycle_status: string | null;
+      wallet_credited: boolean | null;
       amount: number;
+      base_amount: number | null;
+      gst_amount: number | null;
       currency: string;
       user_id: string;
-    }>('SELECT order_id, status, amount, currency, user_id FROM payments WHERE order_id = $1', [
-      order_id,
-    ]);
+    }>(
+      'SELECT order_id, status, lifecycle_status, wallet_credited, amount, base_amount, gst_amount, currency, user_id FROM payments WHERE order_id = $1',
+      [order_id]
+    );
 
     if (!existingPayment) {
       res.status(404).json({ error: 'Order not found' });
@@ -608,7 +580,11 @@ async function handleOrderStatus(req: AuthenticatedRequest, res: Response): Prom
     res.status(200).json({
       order_id: existingPayment.order_id,
       status: existingPayment.status,
+      lifecycle_status: existingPayment.lifecycle_status || existingPayment.status,
+      wallet_credited: Boolean(existingPayment.wallet_credited),
       amount: existingPayment.amount,
+      base_amount: existingPayment.base_amount,
+      gst_amount: existingPayment.gst_amount,
       currency: existingPayment.currency,
     });
   } catch (err: any) {
@@ -699,156 +675,41 @@ async function handleReconcilePayment(req: AuthenticatedRequest, res: Response):
     return;
   }
 
-  const { razorpay_order_id } = req.body || {};
-  if (!razorpay_order_id) {
+  const { razorpay_order_id, order_id } = req.body || {};
+  const targetOrderId = razorpay_order_id || order_id;
+  if (!targetOrderId) {
     res.status(400).json({ error: 'razorpay_order_id is required' });
     return;
   }
 
   try {
-    const existingPayment = await queryPostgresSingle<{
-      id: string;
-      user_id: string;
-      order_id: string;
-      amount: number;
-      base_amount: number | null;
-      gst_amount: number | null;
-      currency: string;
-      status: string;
-      payment_id: string | null;
-    }>(
-      'SELECT id, user_id, order_id, amount, base_amount, gst_amount, currency, status, payment_id FROM payments WHERE order_id = $1',
-      [razorpay_order_id]
-    );
-
-    if (!existingPayment) {
+    const result = await PaymentsService.reconcileOrder(targetOrderId, userId, req.user?.role);
+    res.status(200).json({
+      status: result.status,
+      lifecycle_status: result.lifecycleStatus,
+      settled: result.settled,
+      refunded: result.refunded,
+      wallet_credited: result.walletCredited,
+      wallet_credited_amount: result.walletCreditedAmount,
+      gst_amount: result.gstAmount,
+      total_amount: result.totalAmount,
+      wallet_balance: result.walletBalance,
+      invoice_number: result.invoiceNumber,
+      order_id: result.orderId,
+      payment_id: result.paymentId,
+      duplicate_of_payment_id: result.duplicateOfPaymentId || null,
+      message: result.message || null,
+    });
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (msg.includes('not found')) {
       res.status(404).json({ error: 'Order not found' });
       return;
     }
-
-    if (existingPayment.user_id !== userId && !['admin', 'super_admin'].includes(req.user?.role || '')) {
-      res.status(403).json({ error: 'Forbidden: You do not own this order' });
+    if (msg.includes('Forbidden')) {
+      res.status(403).json({ error: msg });
       return;
     }
-
-    if (existingPayment.status === 'paid') {
-      res.status(200).json({
-        status: 'paid',
-        settled: true,
-        order_id: existingPayment.order_id,
-        payment_id: existingPayment.payment_id,
-      });
-      return;
-    }
-
-    if (existingPayment.status === 'failed' || existingPayment.status === 'refunded') {
-      const refundCheck = await autoRefundIfCapturedAtGateway({
-        paymentRow: existingPayment,
-        reason: 'auto_refund_failed_order_reconcile',
-      });
-      res.status(200).json({
-        status: refundCheck.refunded ? 'refunded' : existingPayment.status,
-        settled: false,
-        refunded: refundCheck.refunded,
-        refund_id: refundCheck.refundId || null,
-      });
-      return;
-    }
-
-    const captured = await findCapturedPaymentForOrder(existingPayment.order_id);
-    if (captured) {
-      const recClient = await pgPool.connect();
-      try {
-        await recClient.query('BEGIN');
-        const lockedRec = await recClient.query<{
-          id: string;
-          status: string;
-          user_id: string;
-          amount: number;
-          base_amount: number | null;
-          gst_amount: number | null;
-          purpose: string | null;
-          muhurat_order_id: string | null;
-          currency: string;
-        }>(
-          'SELECT id, status, user_id, amount, base_amount, gst_amount, purpose, muhurat_order_id, currency FROM payments WHERE id = $1 FOR UPDATE',
-          [existingPayment.id]
-        );
-        const recRow = lockedRec.rows[0];
-        if (recRow && recRow.status === 'pending') {
-          await recClient.query(
-            `UPDATE payments
-             SET payment_id = $1, status = 'paid', gateway_status = 'captured', updated_at = NOW()
-             WHERE id = $2`,
-            [captured.id, recRow.id]
-          );
-          const totalPaidAmount = Number(recRow.amount);
-          const creditAmount = Number(recRow.base_amount ?? totalPaidAmount);
-          const gstAmount = Number(recRow.gst_amount ?? 0);
-          const pPurpose = String(recRow.purpose || '').trim().toLowerCase();
-
-          if (pPurpose === 'muhurat_booking' && recRow.muhurat_order_id) {
-            await recClient.query(
-              `UPDATE muhurat_orders
-               SET payment_status = 'paid', status = 'confirmed', payment_id = $1,
-                   razorpay_order_id = $2, razorpay_payment_id = $3, paid_at = NOW(), updated_at = NOW()
-               WHERE id = $4`,
-              [recRow.id, existingPayment.order_id, captured.id, recRow.muhurat_order_id]
-            );
-            await recordWalletRechargeInvoiceWithClient(recClient, {
-              paymentId: recRow.id,
-              userId: recRow.user_id,
-              baseAmount: totalPaidAmount,
-              gstAmount: 0,
-              totalAmount: totalPaidAmount,
-              currency: recRow.currency || 'INR',
-              referenceType: 'muhurat',
-            });
-          } else {
-            await WalletService.creditWalletWithClient(
-              recClient,
-              recRow.user_id,
-              creditAmount,
-              'wallet_recharge',
-              recRow.id,
-              formatWalletCreditDescription(creditAmount, gstAmount, totalPaidAmount, captured.id)
-            );
-            if (gstAmount > 0 || isWalletRechargePurpose(pPurpose)) {
-              await recordWalletRechargeInvoiceWithClient(recClient, {
-                paymentId: recRow.id,
-                userId: recRow.user_id,
-                baseAmount: creditAmount,
-                gstAmount,
-                totalAmount: totalPaidAmount,
-                currency: recRow.currency || 'INR',
-                referenceType: 'recharge',
-              });
-            }
-          }
-        }
-        await recClient.query('COMMIT');
-      } catch (recErr) {
-        await recClient.query('ROLLBACK').catch(() => {});
-        throw recErr;
-      } finally {
-        recClient.release();
-      }
-
-      res.status(200).json({
-        status: 'paid',
-        settled: true,
-        order_id: existingPayment.order_id,
-        payment_id: captured.id,
-      });
-      return;
-    }
-
-    res.status(200).json({
-      status: existingPayment.status,
-      settled: false,
-      refunded: false,
-    });
-  } catch (err: any) {
     console.error('[Reconcile Payment] Error:', err);
     res.status(500).json({ error: 'Failed to reconcile payment status' });
   }

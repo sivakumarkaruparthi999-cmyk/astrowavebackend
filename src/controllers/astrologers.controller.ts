@@ -84,10 +84,18 @@ export class AstrologersController {
       const formatted = (astrologers || []).map((a: any) => {
         const isBusy = Boolean(a.is_busy || a.active_consultation_type);
         const activeType = a.active_consultation_type || (isBusy ? 'call' : null);
+        const availabilityState = isBusy
+          ? 'BUSY'
+          : a.is_online
+          ? 'ONLINE'
+          : a.availability_state === 'UNAVAILABLE'
+          ? 'UNAVAILABLE'
+          : 'OFFLINE';
         return {
           ...a,
           is_verified: true,
           is_busy: isBusy,
+          availability_state: availabilityState,
           active_consultation_type: isBusy ? activeType : null,
           waiting_users_count: Number(a.waiting_users_count || 0),
           experience_years: Number(a.experience_years || 0),
@@ -121,7 +129,7 @@ export class AstrologersController {
                 ap.call_per_minute_rate, ap.is_muhurat_eligible,
                 ap.is_chat_enabled, ap.is_call_enabled,
                 ap.is_verified, ap.verification_status, u.is_verified AS user_is_verified,
-                ap.is_online, ap.is_busy, ap.rating,
+                ap.is_online, ap.is_busy, ap.availability_state, ap.last_heartbeat_at, ap.active_socket_count, ap.rating,
                 ap.total_reviews, ap.total_consultations, ap.languages, ap.specializations,
                 (SELECT c.type FROM consultations c WHERE c.astrologer_id = u.id AND c.state IN ('ACTIVE', 'ACCEPTED') ORDER BY c.created_at DESC LIMIT 1) AS active_consultation_type,
                 (SELECT COUNT(*)::int FROM consultations c WHERE c.astrologer_id = u.id AND c.state = 'REQUESTED') AS waiting_users_count,
@@ -203,6 +211,14 @@ export class AstrologersController {
           is_muhurat_eligible: Boolean(astrologer.is_muhurat_eligible),
           is_chat_enabled: astrologer.is_chat_enabled !== false,
           is_call_enabled: astrologer.is_call_enabled !== false,
+          availability_state:
+            astrologer.is_busy || astrologer.active_consultation_type
+              ? 'BUSY'
+              : astrologer.is_online
+              ? 'ONLINE'
+              : astrologer.availability_state || 'OFFLINE',
+          last_heartbeat_at: astrologer.last_heartbeat_at || null,
+          active_socket_count: Number(astrologer.active_socket_count || 0),
           rating: Number(astrologer.rating || 5.0),
           total_reviews: Number(astrologer.total_reviews || 0),
           total_consultations: Number(astrologer.total_consultations || 0),
@@ -223,6 +239,7 @@ export class AstrologersController {
       const {
         isOnline,
         isBusy,
+        availabilityState,
         perMinuteRate,
         callPerMinuteRate,
         call_per_minute_rate,
@@ -280,6 +297,20 @@ export class AstrologersController {
         }
       }
 
+      const normalizedAvailability = typeof availabilityState === 'string'
+        ? availabilityState.trim().toUpperCase()
+        : null;
+      if (normalizedAvailability === 'OFFLINE' || normalizedAvailability === 'UNAVAILABLE') {
+        parsedOnline = false;
+        parsedBusy = false;
+      } else if (normalizedAvailability === 'ONLINE') {
+        parsedOnline = true;
+        if (parsedBusy === null) parsedBusy = false;
+      } else if (normalizedAvailability === 'BUSY') {
+        parsedOnline = true;
+        parsedBusy = true;
+      }
+
       let parsedChatEnabled: boolean | null = null;
       const chatVal = isChatEnabled !== undefined ? isChatEnabled : is_chat_enabled;
       if (chatVal !== undefined) {
@@ -325,6 +356,16 @@ export class AstrologersController {
         `UPDATE astrologer_profiles
          SET is_online = COALESCE($1, is_online),
              is_busy = COALESCE($2, is_busy),
+             availability_state = CASE
+               WHEN COALESCE($11, '') IN ('ONLINE', 'OFFLINE', 'BUSY', 'UNAVAILABLE') THEN $11
+               WHEN COALESCE($2, is_busy) = true THEN 'BUSY'
+               WHEN COALESCE($1, is_online) = true THEN 'ONLINE'
+               ELSE 'OFFLINE'
+             END,
+             last_heartbeat_at = CASE
+               WHEN COALESCE($1, is_online) = true THEN NOW()
+               ELSE last_heartbeat_at
+             END,
              per_minute_rate = COALESCE($3, per_minute_rate),
              hourly_rate = COALESCE($4, hourly_rate),
              languages = COALESCE($5, languages),
@@ -334,7 +375,7 @@ export class AstrologersController {
              is_call_enabled = COALESCE($9, is_call_enabled),
              call_per_minute_rate = COALESCE($10, call_per_minute_rate),
              updated_at = NOW()
-         WHERE id = $11`,
+         WHERE id = $12`,
         [
           parsedOnline,
           parsedBusy,
@@ -346,33 +387,85 @@ export class AstrologersController {
           parsedChatEnabled,
           parsedCallEnabled,
           callRateVal,
+          normalizedAvailability && ['ONLINE', 'OFFLINE', 'BUSY', 'UNAVAILABLE'].includes(normalizedAvailability)
+            ? normalizedAvailability
+            : null,
           astrologerId,
         ]
       );
 
       const io = getSocketServer();
+      const updated = await queryPostgresSingle('SELECT * FROM astrologer_profiles WHERE id = $1', [astrologerId]);
 
       if (io) {
         if (parsedOnline === true) {
-          io.emit('astrologer_presence_changed', { astrologerId, isOnline: true });
+          io.emit('astrologer_presence_changed', {
+            astrologerId,
+            isOnline: true,
+            availabilityState: updated?.availability_state || 'ONLINE',
+          });
         } else if (parsedOnline === false) {
-          io.emit('astrologer_presence_changed', { astrologerId, isOnline: false });
+          io.emit('astrologer_presence_changed', {
+            astrologerId,
+            isOnline: false,
+            availabilityState: updated?.availability_state || 'OFFLINE',
+          });
         }
 
         io.emit('astrologer_status_changed', {
           astrologerId,
           ...(parsedOnline !== null ? { isOnline: parsedOnline } : {}),
           ...(parsedBusy !== null ? { isBusy: parsedBusy } : {}),
+          availabilityState: updated?.availability_state || (parsedOnline ? 'ONLINE' : 'OFFLINE'),
           ...(parsedOnline === false ? { activeConsultationType: null } : {}),
           ...(parsedChatEnabled !== null ? { isChatEnabled: parsedChatEnabled } : {}),
           ...(parsedCallEnabled !== null ? { isCallEnabled: parsedCallEnabled } : {}),
         });
       }
 
-      const updated = await queryPostgresSingle('SELECT * FROM astrologer_profiles WHERE id = $1', [astrologerId]);
       res.status(200).json({
         success: true,
         message: 'Status and channel settings updated',
+        data: updated,
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async heartbeat(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const astrologerId = req.user?.userId;
+      if (!astrologerId) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
+
+      const io = getSocketServer();
+      const liveSockets = io?.sockets?.adapter?.rooms?.get(`user_${astrologerId}`)?.size ?? 0;
+
+      const updated = await queryPostgresSingle(
+        `UPDATE astrologer_profiles
+         SET last_heartbeat_at = NOW(),
+             active_socket_count = GREATEST($1::int, active_socket_count),
+             availability_state = CASE
+               WHEN is_busy THEN 'BUSY'
+               WHEN is_online THEN 'ONLINE'
+               ELSE COALESCE(NULLIF(availability_state, ''), 'OFFLINE')
+             END,
+             updated_at = NOW()
+         WHERE id = $2
+         RETURNING id, is_online, is_busy, availability_state, last_heartbeat_at, active_socket_count`,
+        [liveSockets, astrologerId]
+      );
+
+      if (!updated) {
+        res.status(404).json({ success: false, error: 'Astrologer profile not found' });
+        return;
+      }
+
+      res.status(200).json({
+        success: true,
         data: updated,
       });
     } catch (err) {
@@ -543,5 +636,84 @@ export class AstrologersController {
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
     }
+  }
+}
+
+let availabilitySweepTimer: NodeJS.Timeout | null = null;
+
+export async function runAstrologerAvailabilitySweep(
+  timeoutSeconds = Number(process.env.ASTROLOGER_OFFLINE_TIMEOUT_SECONDS || 120)
+): Promise<string[]> {
+  const safeTimeout = Math.max(15, Number.isFinite(timeoutSeconds) ? timeoutSeconds : 120);
+  const io = getSocketServer();
+
+  const candidates = await queryPostgres<{ id: string }>(
+    `SELECT id
+     FROM astrologer_profiles
+     WHERE is_online = true
+       AND (last_heartbeat_at IS NULL OR last_heartbeat_at < NOW() - ($1 || ' seconds')::interval)
+       AND COALESCE(active_socket_count, 0) <= 0
+       AND NOT EXISTS (
+         SELECT 1 FROM consultations c
+         WHERE c.astrologer_id = astrologer_profiles.id AND c.state = 'ACTIVE'
+       )`,
+    [String(safeTimeout)]
+  );
+
+  const markedOfflineIds: string[] = [];
+  for (const row of candidates || []) {
+    const liveRoomSockets = io?.sockets?.adapter?.rooms?.get(`user_${row.id}`)?.size ?? 0;
+    if (liveRoomSockets > 0) {
+      await queryPostgres(
+        `UPDATE astrologer_profiles SET active_socket_count = $1, last_heartbeat_at = NOW() WHERE id = $2`,
+        [liveRoomSockets, row.id]
+      );
+      continue;
+    }
+
+    await queryPostgres(
+      `UPDATE astrologer_profiles
+       SET is_online = false,
+           is_busy = false,
+           availability_state = 'OFFLINE',
+           active_socket_count = 0,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [row.id]
+    );
+    markedOfflineIds.push(row.id);
+
+    if (io) {
+      io.emit('astrologer_presence_changed', {
+        astrologerId: row.id,
+        isOnline: false,
+        availabilityState: 'OFFLINE',
+      });
+      io.emit('astrologer_status_changed', {
+        astrologerId: row.id,
+        isOnline: false,
+        isBusy: false,
+        availabilityState: 'OFFLINE',
+        activeConsultationType: null,
+      });
+    }
+  }
+
+  return markedOfflineIds;
+}
+
+export function startAstrologerAvailabilitySweep(): void {
+  if (availabilitySweepTimer || process.env.NODE_ENV === 'test') return;
+  availabilitySweepTimer = setInterval(() => {
+    runAstrologerAvailabilitySweep().catch((err) => {
+      console.error('[AvailabilitySweep] Error marking stale astrologers offline:', err);
+    });
+  }, 30000);
+}
+
+export function stopAstrologerAvailabilitySweep(): void {
+  if (availabilitySweepTimer) {
+    clearInterval(availabilitySweepTimer);
+    availabilitySweepTimer = null;
   }
 }
