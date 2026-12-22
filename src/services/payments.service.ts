@@ -310,10 +310,10 @@ export class PaymentsService {
     const payment = await queryPostgresSingle(
       `INSERT INTO payments (
         user_id, order_id, amount, base_amount, gst_amount, purpose,
-        package_id, muhurat_order_id, tax_inclusive,
+        package_id, muhurat_order_id, consultation_id, tax_inclusive,
         currency, status, lifecycle_status, gateway, idempotency_key, description
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', 'CREATED', 'razorpay', $11, $12)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending', 'CREATED', 'razorpay', $12, $13)
       RETURNING *`,
       [
         userId,
@@ -324,6 +324,7 @@ export class PaymentsService {
         purpose,
         resolvedPackageId,
         muhuratOrderId || null,
+        consultationId || null,
         Boolean(taxInclusive),
         upperCurrency,
         idempotencyKey || null,
@@ -388,6 +389,14 @@ export class PaymentsService {
     assignedMuhuratAstrologerId: string | null;
     muhuratOrderId: string | null;
     muhuratEventName: string | null;
+    resumedConsultation: {
+      id: string;
+      userId: string;
+      astrologerId: string;
+      ratePerMinute: number;
+      totalPausedSeconds: number;
+      remainingSeconds: number;
+    } | null;
   }> {
     const { lockedPayment, authoritativeOrderId, finalPaymentId, signature, reconciledBy } = params;
     const totalPaidAmount = Number(lockedPayment.amount);
@@ -401,6 +410,14 @@ export class PaymentsService {
     let creditedAmt = 0;
     let assignedMuhuratAstrologerId: string | null = null;
     let muhuratEventName: string | null = null;
+    let resumedConsultation: {
+      id: string;
+      userId: string;
+      astrologerId: string;
+      ratePerMinute: number;
+      totalPausedSeconds: number;
+      remainingSeconds: number;
+    } | null = null;
 
     // Detect potential rapid duplicate recharge (same customer, amount & purpose within 10 minutes)
     const dupCheck = await client.query(
@@ -507,6 +524,49 @@ export class PaymentsService {
           referenceType: 'recharge',
         });
       }
+
+      // Resume linked (or any active paused) consultation without losing call/chat continuity
+      const targetConsRes = lockedPayment.consultation_id
+        ? await client.query(
+            `SELECT id, user_id, astrologer_id, rate_per_minute, billing_paused_at, total_paused_seconds, state
+             FROM consultations WHERE id = $1 AND user_id = $2 AND state = 'ACTIVE' FOR UPDATE`,
+            [lockedPayment.consultation_id, lockedPayment.user_id]
+          )
+        : await client.query(
+            `SELECT id, user_id, astrologer_id, rate_per_minute, billing_paused_at, total_paused_seconds, state
+             FROM consultations
+             WHERE user_id = $1 AND state = 'ACTIVE' AND billing_paused_at IS NOT NULL
+             ORDER BY billing_paused_at DESC LIMIT 1 FOR UPDATE`,
+            [lockedPayment.user_id]
+          );
+
+      const activeCons = targetConsRes.rows[0];
+      if (activeCons) {
+        const addedPauseSecs = activeCons.billing_paused_at
+          ? Math.max(0, Math.floor((Date.now() - new Date(activeCons.billing_paused_at).getTime()) / 1000))
+          : 0;
+        const nextTotalPaused = Number(activeCons.total_paused_seconds || 0) + addedPauseSecs;
+        await client.query(
+          `UPDATE consultations
+           SET billing_paused_at = NULL,
+               recharge_grace_until = NULL,
+               low_balance_warned_at = NULL,
+               pause_reason = NULL,
+               total_paused_seconds = $1,
+               updated_at = NOW()
+           WHERE id = $2`,
+          [nextTotalPaused, activeCons.id]
+        );
+        const rate = Math.max(1, Number(activeCons.rate_per_minute || 20));
+        resumedConsultation = {
+          id: activeCons.id,
+          userId: activeCons.user_id,
+          astrologerId: activeCons.astrologer_id,
+          ratePerMinute: rate,
+          totalPausedSeconds: nextTotalPaused,
+          remainingSeconds: Math.max(0, Math.floor((newBalance / rate) * 60)),
+        };
+      }
     }
 
     await client.query(
@@ -551,6 +611,7 @@ export class PaymentsService {
       assignedMuhuratAstrologerId,
       muhuratOrderId: lockedPayment.muhurat_order_id || null,
       muhuratEventName,
+      resumedConsultation,
     };
   }
 
@@ -699,14 +760,38 @@ export class PaymentsService {
       client.release();
     }
 
-    if (settledMeta?.assignedMuhuratAstrologerId && settledMeta.muhuratOrderId) {
-      const io = getSocketServer();
-      if (io) {
+    const io = getSocketServer();
+    if (io) {
+      io.to(`user_${userId}`).emit('wallet_updated', {
+        balance: newBalance,
+        currency: 'INR',
+      });
+      if (settledMeta?.assignedMuhuratAstrologerId && settledMeta.muhuratOrderId) {
         io.to(`user_${settledMeta.assignedMuhuratAstrologerId}`).emit('muhurat_booking_assigned', {
           orderId: settledMeta.muhuratOrderId,
           eventName: settledMeta.muhuratEventName,
           status: 'ASSIGNED',
         });
+      }
+      if (settledMeta?.resumedConsultation) {
+        const rc = settledMeta.resumedConsultation;
+        const resumePayload = {
+          consultationId: rc.id,
+          walletBalance: newBalance,
+          remainingSeconds: rc.remainingSeconds,
+          totalPausedSeconds: rc.totalPausedSeconds,
+          creditedAmount: settledMeta.creditAmount,
+          isPaused: false,
+          timestamp: new Date().toISOString(),
+        };
+        io.to(`consultation_${rc.id}`)
+          .to(`user_${rc.userId}`)
+          .to(`user_${rc.astrologerId}`)
+          .emit('consultation_recharge_completed', resumePayload);
+        io.to(`consultation_${rc.id}`)
+          .to(`user_${rc.userId}`)
+          .to(`user_${rc.astrologerId}`)
+          .emit('consultation_recharge_resumed', resumePayload);
       }
     }
 

@@ -17,6 +17,9 @@ router.post('/request', authenticate, validateBody(consultationCreateSchema), Co
 router.post('/:id/accept', authenticate, validateUuidParam('id'), ConsultationsController.accept);
 router.post('/:id/start', authenticate, validateUuidParam('id'), ConsultationsController.start);
 router.post('/:id/end', authenticate, validateUuidParam('id'), ConsultationsController.end);
+router.post('/:id/recharge-pause', authenticate, validateUuidParam('id'), ConsultationsController.pauseForRecharge);
+router.post('/:id/recharge-resume', authenticate, validateUuidParam('id'), ConsultationsController.resumeFromRecharge);
+router.get('/:id/billing-status', authenticate, validateUuidParam('id'), ConsultationsController.getBillingStatus);
 router.post('/callback-request', authenticate, ConsultationsController.requestCallback);
 router.get('/callbacks/me', authenticate, ConsultationsController.listAstrologerCallbacks);
 router.patch('/callbacks/:id', authenticate, validateUuidParam('id'), ConsultationsController.updateCallbackStatus);

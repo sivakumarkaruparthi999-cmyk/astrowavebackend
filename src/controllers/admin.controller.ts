@@ -6,6 +6,7 @@ import { disconnectUserSockets, getSocketServer } from '../websocket/socket.serv
 import { StorageService } from '../services/storage.service.js';
 import { WalletService } from '../services/wallet.service.js';
 import { PaymentsService } from '../services/payments.service.js';
+import { getPlatformBillingConfig, updatePlatformBillingConfig } from '../services/platform-config.service.js';
 import {
   getLast4Digits,
   maskBankAccountNumber,
@@ -1564,6 +1565,48 @@ export class AdminController {
       res.status(200).json({
         success: true,
         message: `Withdrawal request updated to ${updated?.status || action}`,
+        data: updated,
+      });
+    } catch (err) {
+      res.status(400).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async getSettings(_req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const config = await getPlatformBillingConfig(true);
+      res.status(200).json({ success: true, data: config });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async updateSettings(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const adminId = req.user?.userId;
+      const body = req.body || {};
+      const updated = await updatePlatformBillingConfig(
+        {
+          lowBalanceWarningSeconds: body.lowBalanceWarningSeconds,
+          rechargeTriggerSeconds: body.rechargeTriggerSeconds,
+          paymentGraceSeconds: body.paymentGraceSeconds,
+          minConsultationMinutes: body.minConsultationMinutes,
+          rechargePackages: body.rechargePackages,
+          defaultChatRate: body.defaultChatRate,
+          defaultCallRate: body.defaultCallRate,
+        },
+        adminId
+      );
+
+      await queryPostgres(
+        `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
+         VALUES ($1, 'update_platform_settings', 'platform_settings', 'default', $2)`,
+        [adminId, JSON.stringify(updated)]
+      ).catch(() => {});
+
+      res.status(200).json({
+        success: true,
+        message: 'Platform settings saved successfully',
         data: updated,
       });
     } catch (err) {

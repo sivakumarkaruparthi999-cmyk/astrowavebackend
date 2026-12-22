@@ -6,6 +6,7 @@ import { BillingService } from '../services/billing.service.js';
 import { CallsService } from '../services/calls.service.js';
 import { StorageService } from '../services/storage.service.js';
 import { AstrologyEngineService } from '../services/astrology.service.js';
+import { getPlatformBillingConfig, getConfiguredRechargePackageList } from '../services/platform-config.service.js';
 import { formatPgDateIso, formatBirthTime12hStrict, normalizeBirthTime24h } from '../utils/birth-time.js';
 import { ChatMessage } from '../models/mongo/ChatMessage.js';
 import { inMemoryChatStore } from './chat.controller.js';
@@ -301,12 +302,13 @@ export class ConsultationsController {
         }
       }
 
+      const platformConfig = await getPlatformBillingConfig();
       const chatRate = Number(astrologer.per_minute_rate);
       const callRate = Number(astrologer.call_per_minute_rate || astrologer.per_minute_rate);
       const hourlyRate = Number(astrologer.hourly_rate);
-      const defaultChat = chatRate > 0 ? chatRate : (hourlyRate > 0 ? Math.round((hourlyRate / 60) * 100) / 100 : 20.0);
-      const ratePerMinute = (type === 'call' || type === 'video') ? (callRate > 0 ? callRate : 25.0) : defaultChat;
-      const minRequiredBalance = ratePerMinute * 1; // Minimum 1 min balance required to start
+      const defaultChat = chatRate > 0 ? chatRate : (hourlyRate > 0 ? Math.round((hourlyRate / 60) * 100) / 100 : platformConfig.defaultChatRate);
+      const ratePerMinute = (type === 'call' || type === 'video') ? (callRate > 0 ? callRate : platformConfig.defaultCallRate) : defaultChat;
+      const minRequiredBalance = ratePerMinute * platformConfig.minConsultationMinutes;
 
       // Check user wallet
       const wallet = await queryPostgresSingle('SELECT balance FROM wallets WHERE user_id = $1', [userId]);
@@ -315,7 +317,7 @@ export class ConsultationsController {
       if (balance < minRequiredBalance) {
         res.status(400).json({
           success: false,
-          error: `Insufficient wallet balance. Minimum ₹${minRequiredBalance.toFixed(2)} (1 minute) required. Current balance: ₹${balance.toFixed(2)}`,
+          error: `Insufficient wallet balance. Minimum ₹${minRequiredBalance.toFixed(2)} (${platformConfig.minConsultationMinutes} minute${platformConfig.minConsultationMinutes > 1 ? 's' : ''}) required. Current balance: ₹${balance.toFixed(2)}`,
         });
         return;
       }
@@ -1350,6 +1352,251 @@ export class ConsultationsController {
       );
 
       res.status(200).json({ success: true, data: updated });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async pauseForRecharge(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.userId;
+      const { id } = req.params;
+      if (!userId) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
+
+      const consultation = await queryPostgresSingle('SELECT * FROM consultations WHERE id = $1', [id]);
+      if (!consultation) {
+        res.status(404).json({ success: false, error: 'Consultation not found' });
+        return;
+      }
+      if (consultation.user_id !== userId) {
+        res.status(403).json({ success: false, error: 'Forbidden' });
+        return;
+      }
+      if (['ENDED', 'CANCELLED', 'EXPIRED', 'REFUNDED'].includes(consultation.state)) {
+        res.status(400).json({ success: false, error: `Consultation is already ${consultation.state}` });
+        return;
+      }
+
+      const config = await getPlatformBillingConfig();
+      const graceSeconds = config.paymentGraceSeconds;
+      const existingGrace = consultation.recharge_grace_until
+        ? new Date(consultation.recharge_grace_until).getTime()
+        : 0;
+      const nextGraceMs = Math.max(existingGrace, Date.now() + graceSeconds * 1000);
+      const graceUntilIso = new Date(nextGraceMs).toISOString();
+
+      const updated = await queryPostgresSingle(
+        `UPDATE consultations
+         SET billing_paused_at = COALESCE(billing_paused_at, NOW()),
+             recharge_grace_until = $1::timestamptz,
+             pause_reason = COALESCE(pause_reason, 'in_session_recharge'),
+             updated_at = NOW()
+         WHERE id = $2
+         RETURNING id, user_id, astrologer_id, billing_paused_at, total_paused_seconds, recharge_grace_until, rate_per_minute`,
+        [graceUntilIso, id]
+      );
+
+      const wallet = await queryPostgresSingle('SELECT balance FROM wallets WHERE user_id = $1', [userId]);
+      const walletBalance = wallet ? Number(wallet.balance) : 0;
+      const rate = Math.max(1, Number(updated.rate_per_minute || 20));
+      const remainingSeconds = Math.max(0, Math.floor((walletBalance / rate) * 60));
+      const remainingGraceSecs = Math.max(0, Math.ceil((nextGraceMs - Date.now()) / 1000));
+
+      const payload = {
+        consultationId: id,
+        isPaused: true,
+        reason: 'in_session_recharge',
+        billingPausedAt: updated.billing_paused_at,
+        graceUntil: graceUntilIso,
+        graceSeconds: remainingGraceSecs,
+        walletBalance,
+        ratePerMinute: rate,
+        remainingSeconds,
+      };
+
+      const io = getSocketServer();
+      if (io) {
+        io.to(`consultation_${id}`)
+          .to(`user_${updated.user_id}`)
+          .to(`user_${updated.astrologer_id}`)
+          .emit('consultation_recharge_paused', payload);
+      }
+
+      res.status(200).json({ success: true, data: payload });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async resumeFromRecharge(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.userId;
+      const role = req.user?.role;
+      const { id } = req.params;
+      if (!userId) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
+
+      const consultation = await queryPostgresSingle('SELECT * FROM consultations WHERE id = $1', [id]);
+      if (!consultation) {
+        res.status(404).json({ success: false, error: 'Consultation not found' });
+        return;
+      }
+      const isAdmin = role === 'admin' || role === 'super_admin';
+      if (consultation.user_id !== userId && !isAdmin) {
+        res.status(403).json({ success: false, error: 'Forbidden' });
+        return;
+      }
+
+      const wallet = await queryPostgresSingle('SELECT balance FROM wallets WHERE user_id = $1', [consultation.user_id]);
+      const walletBalance = wallet ? Number(wallet.balance) : 0;
+      const rate = Math.max(1, Number(consultation.rate_per_minute || 20));
+
+      // Keep grace pause active if balance is below 1 minute rate and caller is only closing UI without recharging
+      if (walletBalance < rate && consultation.pause_reason === 'insufficient_balance_grace') {
+        const graceUntilMs = consultation.recharge_grace_until
+          ? new Date(consultation.recharge_grace_until).getTime()
+          : Date.now();
+        res.status(200).json({
+          success: true,
+          data: {
+            consultationId: id,
+            isPaused: true,
+            walletBalance,
+            ratePerMinute: rate,
+            remainingSeconds: Math.max(0, Math.floor((walletBalance / rate) * 60)),
+            graceUntil: consultation.recharge_grace_until,
+            graceSeconds: Math.max(0, Math.ceil((graceUntilMs - Date.now()) / 1000)),
+          },
+        });
+        return;
+      }
+
+      const addedPauseSecs = consultation.billing_paused_at
+        ? Math.max(0, Math.floor((Date.now() - new Date(consultation.billing_paused_at).getTime()) / 1000))
+        : 0;
+      const nextPausedTotal = Number(consultation.total_paused_seconds || 0) + addedPauseSecs;
+
+      await queryPostgres(
+        `UPDATE consultations
+         SET billing_paused_at = NULL,
+             recharge_grace_until = NULL,
+             pause_reason = NULL,
+             total_paused_seconds = $1,
+             updated_at = NOW()
+         WHERE id = $2`,
+        [nextPausedTotal, id]
+      );
+
+      const remainingSeconds = Math.max(0, Math.floor((walletBalance / rate) * 60));
+      const payload = {
+        consultationId: id,
+        isPaused: false,
+        walletBalance,
+        ratePerMinute: rate,
+        remainingSeconds,
+        totalPausedSeconds: nextPausedTotal,
+      };
+
+      const io = getSocketServer();
+      if (io) {
+        io.to(`consultation_${id}`)
+          .to(`user_${consultation.user_id}`)
+          .to(`user_${consultation.astrologer_id}`)
+          .emit('consultation_recharge_resumed', payload);
+      }
+
+      res.status(200).json({ success: true, data: payload });
+    } catch (err) {
+      res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async getBillingStatus(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.userId;
+      const role = req.user?.role;
+      const { id } = req.params;
+      if (!userId) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
+
+      const consultation = await queryPostgresSingle('SELECT * FROM consultations WHERE id = $1', [id]);
+      if (!consultation) {
+        res.status(404).json({ success: false, error: 'Consultation not found' });
+        return;
+      }
+      const isAdmin = role === 'admin' || role === 'super_admin' || role === 'finance';
+      if (consultation.user_id !== userId && consultation.astrologer_id !== userId && !isAdmin) {
+        res.status(403).json({ success: false, error: 'Forbidden' });
+        return;
+      }
+
+      const [wallet, config, packages] = await Promise.all([
+        queryPostgresSingle('SELECT balance FROM wallets WHERE user_id = $1', [consultation.user_id]),
+        getPlatformBillingConfig(),
+        getConfiguredRechargePackageList(),
+      ]);
+
+      const walletBalance = wallet ? Number(wallet.balance) : 0;
+      const rate = Math.max(1, Number(consultation.rate_per_minute || 20));
+      const totalPausedBase = Number(consultation.total_paused_seconds || 0);
+      const currentPauseSecs = consultation.billing_paused_at
+        ? Math.max(0, Math.floor((Date.now() - new Date(consultation.billing_paused_at).getTime()) / 1000))
+        : 0;
+      const effectiveElapsedSeconds = consultation.astrologer_joined_at
+        ? Math.max(
+            0,
+            Math.floor((Date.now() - new Date(consultation.astrologer_joined_at).getTime()) / 1000) -
+              totalPausedBase -
+              currentPauseSecs
+          )
+        : 0;
+
+      const remainingSeconds = Math.max(0, Math.floor((walletBalance / rate) * 60));
+      const graceUntilMs = consultation.recharge_grace_until
+        ? new Date(consultation.recharge_grace_until).getTime()
+        : null;
+      const graceRemainingSeconds =
+        graceUntilMs !== null ? Math.max(0, Math.ceil((graceUntilMs - Date.now()) / 1000)) : null;
+
+      let stage: 'OK' | 'LOW_BALANCE_WARNING' | 'RECHARGE_REQUIRED' | 'EXPIRED' = 'OK';
+      if (consultation.state === 'ENDED') {
+        stage = walletBalance < rate ? 'EXPIRED' : 'OK';
+      } else if (consultation.billing_paused_at || remainingSeconds <= config.rechargeTriggerSeconds) {
+        stage = 'RECHARGE_REQUIRED';
+      } else if (remainingSeconds <= config.lowBalanceWarningSeconds) {
+        stage = 'LOW_BALANCE_WARNING';
+      }
+
+      res.status(200).json({
+        success: true,
+        data: {
+          consultationId: id,
+          state: consultation.state,
+          walletBalance,
+          ratePerMinute: rate,
+          remainingSeconds,
+          elapsedBillableSeconds: effectiveElapsedSeconds,
+          totalCharged: Number(consultation.total_amount || 0),
+          isPaused: Boolean(consultation.billing_paused_at),
+          billingPausedAt: consultation.billing_paused_at || null,
+          totalPausedSeconds: totalPausedBase + currentPauseSecs,
+          graceUntil: consultation.recharge_grace_until || null,
+          graceRemainingSeconds,
+          pauseReason: consultation.pause_reason || null,
+          stage,
+          lowBalanceWarningSeconds: config.lowBalanceWarningSeconds,
+          rechargeTriggerSeconds: config.rechargeTriggerSeconds,
+          paymentGraceSeconds: config.paymentGraceSeconds,
+          packages,
+        },
+      });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
     }

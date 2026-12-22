@@ -56,6 +56,8 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
     package_id,
     muhuratOrderId,
     muhurat_order_id,
+    consultationId,
+    consultation_id,
     taxInclusive,
     tax_inclusive,
     currency = 'INR',
@@ -76,6 +78,7 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
   let gstAmountInr = 0;
   let resolvedPackageId: string | null = String(packageId || package_id || notes?.package_id || '').trim() || null;
   const resolvedMuhuratOrderId = String(muhuratOrderId || muhurat_order_id || notes?.muhurat_order_id || '').trim() || null;
+  const resolvedConsultationId = String(consultationId || consultation_id || notes?.consultation_id || '').trim() || null;
   const rawTaxInclusive = taxInclusive ?? tax_inclusive ?? notes?.tax_inclusive;
   const isTaxInclusive: boolean | undefined =
     rawTaxInclusive === undefined ? undefined : Boolean(rawTaxInclusive);
@@ -261,9 +264,9 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
 
     const insertedPayment = await queryPostgresSingle<{ id: string }>(
       `INSERT INTO payments (
-        user_id, order_id, amount, base_amount, gst_amount, purpose, package_id, muhurat_order_id, tax_inclusive, currency, status, lifecycle_status, gateway, description
+        user_id, order_id, amount, base_amount, gst_amount, purpose, package_id, muhurat_order_id, consultation_id, tax_inclusive, currency, status, lifecycle_status, gateway, description
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', 'CREATED', 'razorpay', $11)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending', 'CREATED', 'razorpay', $12)
       ON CONFLICT (order_id) DO UPDATE SET updated_at = NOW()
       RETURNING id`,
       [
@@ -275,6 +278,7 @@ async function handleCreateOrder(req: AuthenticatedRequest, res: Response): Prom
         effectivePurpose,
         resolvedPackageId,
         resolvedMuhuratOrderId,
+        resolvedConsultationId,
         Boolean(isTaxInclusive),
         upperCurrency,
         desc,
@@ -500,16 +504,39 @@ async function handleVerifyPayment(req: AuthenticatedRequest, res: Response): Pr
 
   if (alreadyPaid) return;
 
-  if (settlement?.assignedMuhuratAstrologerId && settlement?.muhuratOrderId) {
-    try {
-      getSocketServer()
-        ?.to(`user_${settlement.assignedMuhuratAstrologerId}`)
-        .emit('muhurat_booking_assigned', {
-          muhuratOrderId: settlement.muhuratOrderId,
-          serviceName: settlement.muhuratEventName || 'Muhurat Booking',
-          status: 'ASSIGNED',
-        });
-    } catch {}
+  const io = getSocketServer();
+  if (io) {
+    io.to(`user_${userId}`).emit('wallet_updated', {
+      balance: settledBalance,
+      currency: 'INR',
+    });
+    if (settlement?.assignedMuhuratAstrologerId && settlement?.muhuratOrderId) {
+      io.to(`user_${settlement.assignedMuhuratAstrologerId}`).emit('muhurat_booking_assigned', {
+        muhuratOrderId: settlement.muhuratOrderId,
+        serviceName: settlement.muhuratEventName || 'Muhurat Booking',
+        status: 'ASSIGNED',
+      });
+    }
+    if (settlement?.resumedConsultation) {
+      const rc = settlement.resumedConsultation;
+      const resumePayload = {
+        consultationId: rc.id,
+        walletBalance: settledBalance,
+        remainingSeconds: rc.remainingSeconds,
+        totalPausedSeconds: rc.totalPausedSeconds,
+        creditedAmount: Number(existingPayment.base_amount ?? existingPayment.amount),
+        isPaused: false,
+        timestamp: new Date().toISOString(),
+      };
+      io.to(`consultation_${rc.id}`)
+        .to(`user_${rc.userId}`)
+        .to(`user_${rc.astrologerId}`)
+        .emit('consultation_recharge_completed', resumePayload);
+      io.to(`consultation_${rc.id}`)
+        .to(`user_${rc.userId}`)
+        .to(`user_${rc.astrologerId}`)
+        .emit('consultation_recharge_resumed', resumePayload);
+    }
   }
 
   const verifiedCreditAmount = Number(existingPayment.base_amount ?? existingPayment.amount);

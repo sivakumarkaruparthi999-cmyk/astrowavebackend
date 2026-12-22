@@ -3,6 +3,7 @@ import { CallSession } from '../models/mongo/CallSession.js';
 import { getSocketServer, markConsultationEnded } from '../websocket/socket.server.js';
 import { Server as SocketIOServer } from 'socket.io';
 import mongoose from 'mongoose';
+import { getPlatformBillingConfig } from './platform-config.service.js';
 
 export interface BillingResult {
   billingId: string;
@@ -32,116 +33,269 @@ export class BillingService {
     this.schedulerInterval = setInterval(async () => {
       if (this.isTickProcessing) return;
       this.isTickProcessing = true;
-
       try {
-        const activeConsultations = await queryPostgres(
-          `SELECT id, user_id, astrologer_id, rate_per_minute, start_time, astrologer_joined_at, last_billed_minute, total_amount, type
-           FROM consultations
-           WHERE state = 'ACTIVE' AND astrologer_joined_at IS NOT NULL`
-        );
-
-        if (!activeConsultations || activeConsultations.length === 0) {
-          this.isTickProcessing = false;
-          return;
-        }
-
-        const effectiveIo = io || getSocketServer();
-
-        for (const cons of activeConsultations) {
-          try {
-            const tickResult = await queryPostgresSingle(
-              'SELECT * FROM bill_consultation_minute_tick_atomic($1, 75.00)',
-              [cons.id]
-            );
-
-            if (!tickResult) continue;
-
-            const {
-              status,
-              consultation_id,
-              user_id,
-              astrologer_id,
-              elapsed_seconds,
-              billed_minute,
-              incremental_charge,
-              total_charged,
-              wallet_balance,
-            } = tickResult;
-
-            if (status === 'SUCCESS' && Number(incremental_charge) > 0) {
-              console.log(
-                `[BILLING] Minute tick charged: consultationId=${consultation_id}, billedMinute=${billed_minute}, incremental=₹${incremental_charge}, totalCharged=₹${total_charged}, newWallet=₹${wallet_balance}`
-              );
-
-              if (effectiveIo) {
-                // Broadcast authoritative wallet balance to customer
-                effectiveIo.to(`user_${user_id}`).emit('wallet_updated', {
-                  balance: Number(wallet_balance),
-                  currency: 'INR',
-                });
-
-                // Broadcast tick event to both participants
-                const tickPayload = {
-                  consultationId: consultation_id,
-                  elapsedSeconds: Number(elapsed_seconds),
-                  billedMinute: Number(billed_minute),
-                  incrementalCharge: Number(incremental_charge),
-                  totalCharged: Number(total_charged),
-                  remainingBalance: Number(wallet_balance),
-                  currency: 'INR',
-                };
-                effectiveIo.to(`consultation_${consultation_id}`).emit('consultation_tick', tickPayload);
-                effectiveIo.to(`user_${user_id}`).emit('consultation_tick', tickPayload);
-                effectiveIo.to(`user_${astrologer_id}`).emit('consultation_tick', tickPayload);
-              }
-            } else if (status === 'INSUFFICIENT_BALANCE') {
-              console.warn(
-                `[BILLING] Insufficient balance for consultation ${consultation_id}. Wallet: ₹${wallet_balance}, Needed: ₹${incremental_charge}. Terminating session.`
-              );
-
-              if (effectiveIo) {
-                const lowBalPayload = {
-                  consultationId: consultation_id,
-                  message: 'Consultation ended due to insufficient wallet balance.',
-                  balance: Number(wallet_balance),
-                };
-                effectiveIo.to(`consultation_${consultation_id}`).emit('insufficient_balance', lowBalPayload);
-                effectiveIo.to(`user_${user_id}`).emit('insufficient_balance', lowBalPayload);
-                effectiveIo.to(`user_${astrologer_id}`).emit('insufficient_balance', lowBalPayload);
-
-                const endPayload = {
-                  consultationId: consultation_id,
-                  reason: 'insufficient_balance',
-                  endedBy: 'system',
-                  timestamp: new Date().toISOString(),
-                };
-                effectiveIo.to(`consultation_${consultation_id}`)
-                  .to(`user_${user_id}`)
-                  .to(`user_${astrologer_id}`)
-                  .emit('call_end', endPayload);
-                effectiveIo.to(`consultation_${consultation_id}`)
-                  .to(`user_${user_id}`)
-                  .to(`user_${astrologer_id}`)
-                  .emit('call_ended', endPayload);
-              }
-
-              // Auto-settle remaining usage
-              await this.endAndBillConsultation({
-                consultationId: consultation_id,
-                callerUserId: user_id,
-                durationSeconds: Number(elapsed_seconds),
-              }).catch((e) => console.error('[BILLING] Error auto-settling low balance call:', e));
-            }
-          } catch (itemErr) {
-            console.error(`[BILLING] Error executing tick for consultation ${cons.id}:`, itemErr);
-          }
-        }
+        await this.processBillingCycle(io);
       } catch (loopErr) {
         console.error('[BILLING] Error in billing scheduler loop:', loopErr);
       } finally {
         this.isTickProcessing = false;
       }
     }, 5000);
+  }
+
+  /**
+   * Executes one authoritative 3-stage wallet monitoring & billing cycle across all ACTIVE consultations:
+   * - Stage 1: Low balance warning (when remaining seconds <= lowBalanceWarningSeconds)
+   * - Stage 2: Automatic in-session recharge panel trigger + payment grace period pause when insufficient
+   * - Stage 3: Graceful session end when payment grace period expires without sufficient recharge
+   */
+  static async processBillingCycle(ioOverride?: SocketIOServer): Promise<void> {
+    const config = await getPlatformBillingConfig();
+    const activeConsultations = await queryPostgres(
+      `SELECT c.id, c.user_id, c.astrologer_id, c.rate_per_minute, c.start_time,
+              c.astrologer_joined_at, c.last_billed_minute, c.total_amount, c.type,
+              c.billing_paused_at, c.total_paused_seconds, c.recharge_grace_until,
+              c.low_balance_warned_at, c.pause_reason,
+              COALESCE(w.balance, 0) AS wallet_balance
+       FROM consultations c
+       LEFT JOIN wallets w ON w.user_id = c.user_id
+       WHERE c.state = 'ACTIVE' AND c.astrologer_joined_at IS NOT NULL`
+    );
+
+    if (!activeConsultations || activeConsultations.length === 0) {
+      return;
+    }
+
+    const effectiveIo = ioOverride || getSocketServer();
+
+    for (const cons of activeConsultations) {
+      try {
+        const ratePerMinute = Math.max(1, Number(cons.rate_per_minute || 20));
+        const currentWalletBalance = Math.max(0, Number(cons.wallet_balance || 0));
+
+        // Handle active recharge / insufficient-balance grace hold
+        if (cons.billing_paused_at || cons.recharge_grace_until) {
+          const graceUntilMs = cons.recharge_grace_until
+            ? new Date(cons.recharge_grace_until).getTime()
+            : null;
+          const graceExpired = graceUntilMs !== null && Date.now() >= graceUntilMs;
+
+          // Auto-resume if customer recharged sufficiently via external webhook before expiry
+          if (currentWalletBalance >= ratePerMinute && cons.pause_reason === 'insufficient_balance_grace') {
+            const addedPause = cons.billing_paused_at
+              ? Math.max(0, Math.floor((Date.now() - new Date(cons.billing_paused_at).getTime()) / 1000))
+              : 0;
+            const nextPaused = Number(cons.total_paused_seconds || 0) + addedPause;
+            await queryPostgres(
+              `UPDATE consultations
+               SET billing_paused_at = NULL,
+                   recharge_grace_until = NULL,
+                   low_balance_warned_at = NULL,
+                   pause_reason = NULL,
+                   total_paused_seconds = $1,
+                   updated_at = NOW()
+               WHERE id = $2`,
+              [nextPaused, cons.id]
+            );
+            const remainingSeconds = Math.max(0, Math.floor((currentWalletBalance / ratePerMinute) * 60));
+            if (effectiveIo) {
+              effectiveIo
+                .to(`consultation_${cons.id}`)
+                .to(`user_${cons.user_id}`)
+                .to(`user_${cons.astrologer_id}`)
+                .emit('consultation_recharge_completed', {
+                  consultationId: cons.id,
+                  walletBalance: currentWalletBalance,
+                  remainingSeconds,
+                  totalPausedSeconds: nextPaused,
+                  isPaused: false,
+                });
+            }
+          } else if (graceExpired) {
+            // Stage 3: Grace period expired without recharge -> settle billable time & terminate gracefully
+            const pausedSecs = cons.billing_paused_at
+              ? Math.max(0, Math.floor((Date.now() - new Date(cons.billing_paused_at).getTime()) / 1000))
+              : 0;
+            const totalPaused = Number(cons.total_paused_seconds || 0) + pausedSecs;
+            const wallSinceJoin = Math.max(
+              0,
+              Math.floor((Date.now() - new Date(cons.astrologer_joined_at).getTime()) / 1000)
+            );
+            const billableSeconds = Math.max(0, wallSinceJoin - totalPaused);
+
+            await queryPostgres(
+              `UPDATE consultations
+               SET billing_paused_at = NULL,
+                   recharge_grace_until = NULL,
+                   pause_reason = NULL,
+                   total_paused_seconds = $1,
+                   updated_at = NOW()
+               WHERE id = $2`,
+              [totalPaused, cons.id]
+            );
+
+            if (effectiveIo) {
+              const lowBalPayload = {
+                consultationId: cons.id,
+                stage: 'EXPIRED',
+                message: 'Grace period expired without sufficient recharge. Session ended cleanly with history preserved.',
+                walletBalance: currentWalletBalance,
+                balance: currentWalletBalance,
+              };
+              effectiveIo
+                .to(`consultation_${cons.id}`)
+                .to(`user_${cons.user_id}`)
+                .to(`user_${cons.astrologer_id}`)
+                .emit('insufficient_balance', lowBalPayload);
+            }
+
+            await this.endAndBillConsultation({
+              consultationId: cons.id,
+              callerUserId: cons.user_id,
+              durationSeconds: billableSeconds,
+            }).catch((e) => console.error('[BILLING] Error auto-settling expired grace session:', e));
+            continue;
+          } else if (graceUntilMs !== null && effectiveIo) {
+            const graceRemainingSeconds = Math.max(0, Math.ceil((graceUntilMs - Date.now()) / 1000));
+            effectiveIo
+              .to(`consultation_${cons.id}`)
+              .to(`user_${cons.user_id}`)
+              .to(`user_${cons.astrologer_id}`)
+              .emit('consultation_recharge_paused', {
+                consultationId: cons.id,
+                isPaused: true,
+                reason: cons.pause_reason || 'in_session_recharge',
+                graceUntil: new Date(graceUntilMs).toISOString(),
+                graceSeconds: graceRemainingSeconds,
+                walletBalance: currentWalletBalance,
+                ratePerMinute,
+              });
+          }
+          continue;
+        }
+
+        const tickResult = await queryPostgresSingle(
+          'SELECT * FROM bill_consultation_minute_tick_atomic($1, 75.00)',
+          [cons.id]
+        );
+
+        if (!tickResult) continue;
+
+        const {
+          status,
+          consultation_id,
+          user_id,
+          astrologer_id,
+          elapsed_seconds,
+          billed_minute,
+          incremental_charge,
+          total_charged,
+          wallet_balance,
+        } = tickResult;
+
+        const latestBalance = Math.max(0, Number(wallet_balance ?? currentWalletBalance));
+        const remainingSeconds = Math.max(0, Math.floor((latestBalance / ratePerMinute) * 60));
+
+        if (status === 'SUCCESS') {
+          console.log(
+            `[BILLING] Minute tick charged: consultationId=${consultation_id}, billedMinute=${billed_minute}, incremental=₹${incremental_charge}, totalCharged=₹${total_charged}, newWallet=₹${latestBalance}`
+          );
+
+          if (effectiveIo) {
+            effectiveIo.to(`user_${user_id}`).emit('wallet_updated', {
+              balance: latestBalance,
+              currency: 'INR',
+            });
+
+            const tickPayload = {
+              consultationId: consultation_id,
+              elapsedSeconds: Number(elapsed_seconds),
+              billedMinute: Number(billed_minute),
+              incrementalCharge: Number(incremental_charge),
+              totalCharged: Number(total_charged),
+              remainingBalance: latestBalance,
+              walletBalance: latestBalance,
+              remainingSeconds,
+              ratePerMinute,
+              totalPausedSeconds: Number(cons.total_paused_seconds || 0),
+              currency: 'INR',
+            };
+            effectiveIo.to(`consultation_${consultation_id}`).emit('consultation_tick', tickPayload);
+            effectiveIo.to(`user_${user_id}`).emit('consultation_tick', tickPayload);
+            effectiveIo.to(`user_${astrologer_id}`).emit('consultation_tick', tickPayload);
+          }
+        }
+
+        if (status === 'INSUFFICIENT_BALANCE') {
+          // Enter Stage 2 grace hold instead of disconnecting immediately
+          const graceUntil = new Date(Date.now() + config.paymentGraceSeconds * 1000).toISOString();
+          await queryPostgres(
+            `UPDATE consultations
+             SET billing_paused_at = COALESCE(billing_paused_at, NOW()),
+                 recharge_grace_until = COALESCE(recharge_grace_until, $1::timestamptz),
+                 pause_reason = 'insufficient_balance_grace',
+                 updated_at = NOW()
+             WHERE id = $2`,
+            [graceUntil, consultation_id]
+          );
+
+          if (effectiveIo) {
+            const payload = {
+              consultationId: consultation_id,
+              stage: 'RECHARGE_REQUIRED',
+              isPaused: true,
+              reason: 'insufficient_balance_grace',
+              graceSeconds: config.paymentGraceSeconds,
+              graceUntil,
+              walletBalance: latestBalance,
+              ratePerMinute,
+              remainingSeconds: 0,
+              message: `Wallet balance (₹${latestBalance.toFixed(2)}) reached limit. Complete recharge within ${config.paymentGraceSeconds}s to continue seamlessly.`,
+            };
+            effectiveIo.to(`user_${user_id}`).emit('wallet_recharge_required', payload);
+            effectiveIo
+              .to(`consultation_${consultation_id}`)
+              .to(`user_${user_id}`)
+              .to(`user_${astrologer_id}`)
+              .emit('consultation_recharge_paused', payload);
+          }
+          continue;
+        }
+
+        // Proactive Stage 1 (Low Balance Warning) & Stage 2 (Recharge Required) thresholds
+        if (remainingSeconds <= config.rechargeTriggerSeconds) {
+          if (effectiveIo) {
+            effectiveIo.to(`user_${user_id}`).emit('wallet_recharge_required', {
+              consultationId: consultation_id,
+              stage: 'RECHARGE_REQUIRED',
+              isPaused: false,
+              remainingSeconds,
+              walletBalance: latestBalance,
+              ratePerMinute,
+              graceSeconds: config.paymentGraceSeconds,
+              message: `Only ${remainingSeconds}s of talk/chat time left! Recharge now to continue uninterrupted.`,
+            });
+          }
+        } else if (remainingSeconds <= config.lowBalanceWarningSeconds && !cons.low_balance_warned_at) {
+          await queryPostgres(
+            `UPDATE consultations SET low_balance_warned_at = NOW(), updated_at = NOW() WHERE id = $1`,
+            [consultation_id]
+          );
+          if (effectiveIo) {
+            effectiveIo.to(`user_${user_id}`).emit('wallet_low_balance_warning', {
+              consultationId: consultation_id,
+              stage: 'LOW_BALANCE_WARNING',
+              remainingSeconds,
+              walletBalance: latestBalance,
+              ratePerMinute,
+              message: `Low wallet balance: approx. ${Math.ceil(remainingSeconds / 60)} min left.`,
+            });
+          }
+        }
+      } catch (itemErr) {
+        console.error(`[BILLING] Error executing tick for consultation ${cons.id}:`, itemErr);
+      }
+    }
   }
 
   /**
@@ -225,12 +379,19 @@ export class BillingService {
       // MongoDB lookup error shouldn't block billing
     }
 
-    // 2. Check PostgreSQL astrologer_joined_at strictly (do not bill before astrologer enters/connects)
+    // 2. Check PostgreSQL astrologer_joined_at strictly and subtract any payment pause duration
     const effectiveJoinedAt = consultation.astrologer_joined_at;
+    const accumulatedPausedSeconds = Number(consultation.total_paused_seconds || 0);
+    const activePauseSeconds = consultation.billing_paused_at
+      ? Math.max(0, Math.floor((Date.now() - new Date(consultation.billing_paused_at).getTime()) / 1000))
+      : 0;
+    const totalPausedSeconds = accumulatedPausedSeconds + activePauseSeconds;
+
     if (effectiveJoinedAt) {
       isConnectedCall = true;
-      const wallClockSeconds = Math.max(0, Math.floor((Date.now() - new Date(effectiveJoinedAt).getTime()) / 1000));
-      reconciledSeconds = Math.max(reconciledSeconds, wallClockSeconds);
+      const rawWallClockSeconds = Math.max(0, Math.floor((Date.now() - new Date(effectiveJoinedAt).getTime()) / 1000));
+      const billableWallClockSeconds = Math.max(0, rawWallClockSeconds - totalPausedSeconds);
+      reconciledSeconds = Math.max(reconciledSeconds, billableWallClockSeconds);
     } else {
       // Astrologer NEVER entered/connected the consultation: amount must NOT be deducted
       isConnectedCall = false;
@@ -249,10 +410,11 @@ export class BillingService {
       }
     }
 
-    // Cap reported duration strictly against actual elapsed wall-clock time since astrologer joined or started
+    // Cap reported duration strictly against actual billable elapsed wall-clock time (excluding pauses)
     const startTime = effectiveJoinedAt ? new Date(effectiveJoinedAt).getTime() : Date.now();
-    const actualElapsedSeconds = Math.max(0, Math.floor((Date.now() - startTime) / 1000) + 60); // 60s grace buffer
-    const maxPossibleSeconds = Math.min(7200, actualElapsedSeconds);
+    const rawElapsedSinceJoin = Math.max(0, Math.floor((Date.now() - startTime) / 1000));
+    const billableCap = Math.max(0, rawElapsedSinceJoin - totalPausedSeconds + 60); // 60s grace buffer
+    const maxPossibleSeconds = Math.min(7200, billableCap);
     if (reconciledSeconds > maxPossibleSeconds) {
       reconciledSeconds = maxPossibleSeconds;
     }

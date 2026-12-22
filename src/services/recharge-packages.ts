@@ -32,7 +32,27 @@ const PACKAGE_BY_TOTAL_INR = new Map<number, RechargePackage>(
 export function getRechargePackageById(packageId?: string | null): RechargePackage | null {
   if (!packageId) return null;
   const clean = String(packageId).trim().toLowerCase();
-  return RECHARGE_PACKAGES.find((p) => p.id === clean || String(p.baseAmount) === clean) || null;
+  const preset = RECHARGE_PACKAGES.find((p) => p.id === clean || String(p.baseAmount) === clean);
+  if (preset) return preset;
+
+  // Support custom admin-configured recharge package tiers like pack_250 or pack_2000
+  const m = clean.match(/^pack_(\d+)$/);
+  if (m) {
+    const amt = Number(m[1]);
+    if (Number.isFinite(amt) && amt >= 10 && amt <= 100000) {
+      const b = calculateWalletRechargeBreakdown(amt);
+      return {
+        id: `pack_${amt}`,
+        label: `₹${amt.toLocaleString('en-IN')}`,
+        baseAmount: b.baseAmount,
+        gstRatePercent: b.gstRatePercent,
+        gstAmount: b.gstAmount,
+        totalAmount: b.totalAmount,
+        popular: amt === 500,
+      };
+    }
+  }
+  return null;
 }
 
 /**

@@ -46,6 +46,9 @@ router.put('/bank-accounts/:id/verify', financeAllowed, validateUuidParam('id'),
 router.get('/payouts', financeAllowed, AdminController.listPayoutRequests);
 router.post('/payouts/:id/process', financeAllowed, validateUuidParam('id'), AdminController.processPayoutRequest);
 
+router.get('/settings', AdminController.getSettings);
+router.put('/settings', adminOnly, AdminController.updateSettings);
+
 router.get('/audit-logs', adminOnly, validatePagination, AdminController.listAuditLogs);
 router.get('/notifications', AdminController.getAdminNotifications);
 router.post('/notifications/broadcast', adminOnly, AdminController.broadcastNotification);

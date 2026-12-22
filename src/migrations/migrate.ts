@@ -62,6 +62,7 @@ export async function runMigrations(closePool: boolean = true) {
       '033_platform_upgrades_and_fixes.sql',
       '034_horoscope_and_kundli_fixes.sql',
       '035_payment_call_muhurat_availability.sql',
+      '036_in_session_recharge_and_billing_config.sql',
     ];
 
     let appliedCount = 0;
