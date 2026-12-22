@@ -56,6 +56,7 @@ export class BillingService {
               c.astrologer_joined_at, c.last_billed_minute, c.total_amount, c.type,
               c.billing_paused_at, c.total_paused_seconds, c.recharge_grace_until,
               c.low_balance_warned_at, c.pause_reason,
+              c.billing_mode, c.muhurat_order_id, c.included_duration_seconds, c.consumed_duration_seconds,
               COALESCE(w.balance, 0) AS wallet_balance
        FROM consultations c
        LEFT JOIN wallets w ON w.user_id = c.user_id
@@ -194,6 +195,54 @@ export class BillingService {
         } = tickResult;
 
         const latestBalance = Math.max(0, Number(wallet_balance ?? currentWalletBalance));
+
+        if (status === 'INCLUDED_FREE' || status === 'INCLUDED_LIMIT_REACHED') {
+          const includedLimit = Math.max(60, Number(cons.included_duration_seconds || 300));
+          const usedTotal = Math.min(includedLimit, Math.max(0, Number(elapsed_seconds || 0)));
+          const includedRemaining = Math.max(0, includedLimit - usedTotal);
+
+          if (cons.muhurat_order_id) {
+            await queryPostgres(
+              `UPDATE muhurat_orders
+               SET consultation_status = $1,
+                   consultation_duration_seconds = GREATEST(consultation_duration_seconds, $2),
+                   updated_at = NOW()
+               WHERE id = $3`,
+              [status === 'INCLUDED_LIMIT_REACHED' ? 'COMPLETED' : 'IN_PROGRESS', usedTotal, cons.muhurat_order_id]
+            ).catch(() => {});
+          }
+
+          if (effectiveIo) {
+            const tickPayload = {
+              consultationId: consultation_id,
+              billingMode: 'MUHURAT_INCLUDED_CONSULTATION',
+              muhuratOrderId: cons.muhurat_order_id || null,
+              elapsedSeconds: usedTotal,
+              includedDurationSeconds: includedLimit,
+              remainingSeconds: includedRemaining,
+              billedMinute: 0,
+              incrementalCharge: 0,
+              totalCharged: 0,
+              remainingBalance: latestBalance,
+              walletBalance: latestBalance,
+              ratePerMinute: 0,
+              currency: 'INR',
+            };
+            effectiveIo.to(`consultation_${consultation_id}`).emit('consultation_tick', tickPayload);
+            effectiveIo.to(`user_${user_id}`).emit('consultation_tick', tickPayload);
+            effectiveIo.to(`user_${astrologer_id}`).emit('consultation_tick', tickPayload);
+          }
+
+          if (status === 'INCLUDED_LIMIT_REACHED') {
+            await this.endAndBillConsultation({
+              consultationId: consultation_id,
+              callerUserId: user_id,
+              durationSeconds: Math.max(0, usedTotal - Number(cons.consumed_duration_seconds || 0)),
+            }).catch((e) => console.error('[BILLING] Error ending included 5-min Muhurat call:', e));
+          }
+          continue;
+        }
+
         const remainingSeconds = Math.max(0, Math.floor((latestBalance / ratePerMinute) * 60));
 
         if (status === 'SUCCESS') {
@@ -410,6 +459,8 @@ export class BillingService {
       }
     }
 
+    const isIncludedMuhurat = consultation.billing_mode === 'MUHURAT_INCLUDED_CONSULTATION';
+
     // Cap reported duration strictly against actual billable elapsed wall-clock time (excluding pauses)
     const startTime = effectiveJoinedAt ? new Date(effectiveJoinedAt).getTime() : Date.now();
     const rawElapsedSinceJoin = Math.max(0, Math.floor((Date.now() - startTime) / 1000));
@@ -417,6 +468,101 @@ export class BillingService {
     const maxPossibleSeconds = Math.min(7200, billableCap);
     if (reconciledSeconds > maxPossibleSeconds) {
       reconciledSeconds = maxPossibleSeconds;
+    }
+
+    // Dedicated zero-charge settlement branch for complimentary 5-minute Muhurat consultations
+    if (isIncludedMuhurat) {
+      const includedLimit = Math.max(60, Number(consultation.included_duration_seconds || 300));
+      const priorUsed = Number(consultation.consumed_duration_seconds || 0);
+      const currentLegSeconds = effectiveJoinedAt
+        ? Math.max(
+            0,
+            rawElapsedSinceJoin - totalPausedSeconds,
+            durationSeconds !== undefined && durationSeconds > 0
+              ? Math.min(durationSeconds, rawElapsedSinceJoin + 10)
+              : 0
+          )
+        : 0;
+      const totalUsed = effectiveJoinedAt
+        ? Math.min(includedLimit, priorUsed + currentLegSeconds)
+        : priorUsed;
+
+      const billingRes = await queryPostgresSingle(
+        'SELECT settle_consultation_billing_atomic($1, $2, 0.00, $3) AS id',
+        [consultationId, totalUsed, idempotencyKey || null]
+      );
+      const billingRecord = await queryPostgresSingle(
+        'SELECT * FROM consultation_billing WHERE id = $1',
+        [billingRes.id]
+      );
+
+      await queryPostgres('UPDATE astrologer_profiles SET is_busy = false WHERE id = $1', [
+        consultation.astrologer_id,
+      ]);
+
+      if (consultation.muhurat_order_id && totalUsed <= 0) {
+        await queryPostgres(
+          `UPDATE muhurat_orders
+           SET consultation_status = 'READY',
+               updated_at = NOW()
+           WHERE id = $1`,
+          [consultation.muhurat_order_id]
+        ).catch(() => {});
+      }
+
+      const result: BillingResult = {
+        billingId: billingRecord.id,
+        consultationId,
+        billedDurationSeconds: totalUsed,
+        billedMinutes: Number((totalUsed / 60).toFixed(2)),
+        grossAmount: 0,
+        platformFee: 0,
+        astrologerEarnings: 0,
+        currency: 'INR',
+        status: totalUsed >= includedLimit ? 'completed' : 'included_partial',
+      };
+
+      markConsultationEnded(consultationId);
+      const io = getSocketServer();
+      if (io) {
+        const payload = {
+          id: `sys_ended_${consultationId}`,
+          _id: `sys_ended_${consultationId}`,
+          consultationId,
+          billingMode: 'MUHURAT_INCLUDED_CONSULTATION',
+          muhuratOrderId: consultation.muhurat_order_id || null,
+          status: 'ENDED',
+          billedDurationSeconds: totalUsed,
+          billedMinutes: result.billedMinutes,
+          includedDurationSeconds: includedLimit,
+          remainingIncludedSeconds: Math.max(0, includedLimit - totalUsed),
+          grossAmount: 0,
+          astrologerEarnings: 0,
+          currency: 'INR',
+        };
+        const endRoomTargets = io
+          .to(`consultation_${consultationId}`)
+          .to(`user_${consultation.user_id}`)
+          .to(`user_${consultation.astrologer_id}`);
+        endRoomTargets.emit('consultation_ended', payload);
+        const callEndPayload = {
+          consultationId,
+          endedBy: callerUserId,
+          durationSeconds: totalUsed,
+          billingMode: 'MUHURAT_INCLUDED_CONSULTATION',
+          timestamp: new Date().toISOString(),
+        };
+        endRoomTargets.emit('call_end', callEndPayload);
+        endRoomTargets.emit('call_ended', callEndPayload);
+        io.emit('astrologer_status_changed', {
+          astrologerId: consultation.astrologer_id,
+          isBusy: false,
+          activeConsultationType: null,
+          waitingUsersCount: 0,
+        });
+      }
+
+      return result;
     }
 
     // Zero-duration safety: if call was never connected and nothing was billed in ticks, charge is strictly ₹0.00

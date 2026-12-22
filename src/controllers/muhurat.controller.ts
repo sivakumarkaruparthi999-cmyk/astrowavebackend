@@ -5,6 +5,11 @@ import { AstrologyEngineService } from '../services/astrology.service.js';
 import { PaymentsService } from '../services/payments.service.js';
 import { normalizeBirthTime24h } from '../utils/birth-time.js';
 import { getSocketServer } from '../websocket/socket.server.js';
+import {
+  computeMuhuratRevenueSplit,
+  MUHURAT_INCLUDED_DURATION_SECONDS,
+  MuhuratWorkflowService,
+} from '../services/muhurat-workflow.service.js';
 
 export class MuhuratController {
   static async listServices(_req: Request, res: Response): Promise<void> {
@@ -107,6 +112,17 @@ export class MuhuratController {
         return;
       }
 
+      // Explicitly block Marriage Muhurat from new customer bookings while preserving historical records
+      const normalizedTypeCheck = String(eventType || eventName || '').trim().toLowerCase();
+      if (normalizedTypeCheck === 'marriage' || normalizedTypeCheck.includes('marriage muhurat') || normalizedTypeCheck.includes('vivaha')) {
+        res.status(400).json({
+          success: false,
+          code: 'SERVICE_DISCONTINUED',
+          error: 'Marriage Muhurat is no longer available for new bookings.',
+        });
+        return;
+      }
+
       // Authoritative pricing lookup strictly from PostgreSQL muhurat_services catalog (ignores any client price)
       const serviceRow = await queryPostgresSingle<{
         id: string;
@@ -118,6 +134,7 @@ export class MuhuratController {
         `SELECT id, slug, name, telugu_name, fixed_price
          FROM muhurat_services
          WHERE is_active = true
+           AND slug != 'marriage'
            AND (
              ($1::text IS NOT NULL AND id::text = $1)
              OR LOWER(slug) = LOWER($2)
@@ -136,6 +153,7 @@ export class MuhuratController {
       }
 
       const authoritativePrice = Number(serviceRow.fixed_price);
+      const split = computeMuhuratRevenueSplit(authoritativePrice);
       let normalizedBirthTime: string | null = null;
       if (birthTime) {
         normalizedBirthTime = normalizeBirthTime24h(birthTime, true);
@@ -188,7 +206,8 @@ export class MuhuratController {
         `INSERT INTO muhurat_orders (
            user_id, service_id, event_type, event_name, telugu_name,
            start_date, end_date, requested_time, place, latitude, longitude, timezone, notes,
-           amount, status, payment_status, astrologer_id, assignment_mode,
+           amount, vendor_commission, platform_commission,
+           status, payment_status, astrologer_id, assignment_mode,
            assigned_by, assigned_at,
            customer_name, customer_phone, customer_email,
            birth_date, birth_time, birth_place, details
@@ -196,11 +215,12 @@ export class MuhuratController {
          VALUES (
            $1, $2, $3, $4, $5,
            $6, $7, $8, $9, $10, $11, $12, $13,
-           $14, 'PAYMENT_PENDING', 'pending', $15, $16,
-           CASE WHEN $15::uuid IS NOT NULL THEN $1::uuid ELSE NULL END,
-           CASE WHEN $15::uuid IS NOT NULL THEN NOW() ELSE NULL END,
-           $17, $18, $19,
-           $20, $21, $22, $23::jsonb
+           $14, $15, $16,
+           'PAYMENT_PENDING', 'pending', $17, $18,
+           CASE WHEN $17::uuid IS NOT NULL THEN $1::uuid ELSE NULL END,
+           CASE WHEN $17::uuid IS NOT NULL THEN NOW() ELSE NULL END,
+           $19, $20, $21,
+           $22, $23, $24, $25::jsonb
          )
          RETURNING *`,
         [
@@ -218,6 +238,8 @@ export class MuhuratController {
           timezone || 'Asia/Kolkata',
           String(notes || '').trim(),
           authoritativePrice,
+          split.vendorCommission,
+          split.platformCommission,
           resolvedAstrologerId,
           assignmentMode,
           String(customerName || userProfile?.full_name || '').trim() || null,
@@ -287,11 +309,15 @@ export class MuhuratController {
                 ap.display_name AS astrologer_name,
                 ap.experience_years AS astrologer_experience,
                 ap.rating AS astrologer_rating,
-                astro_p.avatar_url AS astrologer_avatar
+                astro_p.avatar_url AS astrologer_avatar,
+                c.state AS linked_consultation_state,
+                COALESCE(c.included_duration_seconds, 300) AS included_duration_seconds,
+                COALESCE(c.consumed_duration_seconds, mo.consultation_duration_seconds, 0) AS consumed_duration_seconds
          FROM muhurat_orders mo
          LEFT JOIN muhurat_services ms ON ms.id = mo.service_id OR ms.slug = mo.event_type
          LEFT JOIN astrologer_profiles ap ON ap.id = mo.astrologer_id
          LEFT JOIN profiles astro_p ON astro_p.id = mo.astrologer_id
+         LEFT JOIN consultations c ON c.id = mo.consultation_id
          WHERE mo.user_id = $1
          ORDER BY mo.created_at DESC
          LIMIT $2 OFFSET $3`,
@@ -299,11 +325,20 @@ export class MuhuratController {
       );
       res.status(200).json({
         success: true,
-        data: (orders || []).map((o: any) => ({
-          ...o,
-          amount: Number(o.amount),
-          telugu_name: o.telugu_name || o.service_telugu_name || null,
-        })),
+        data: (orders || []).map((o: any) => {
+          const includedSecs = Number(o.included_duration_seconds || MUHURAT_INCLUDED_DURATION_SECONDS);
+          const usedSecs = Math.min(includedSecs, Math.max(0, Number(o.consumed_duration_seconds || 0)));
+          return {
+            ...o,
+            amount: Number(o.amount),
+            vendor_commission: Number(o.vendor_commission || 0),
+            platform_commission: Number(o.platform_commission || 0),
+            included_duration_seconds: includedSecs,
+            consumed_duration_seconds: usedSecs,
+            remaining_included_seconds: Math.max(0, includedSecs - usedSecs),
+            telugu_name: o.telugu_name || o.service_telugu_name || null,
+          };
+        }),
       });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
@@ -360,11 +395,15 @@ export class MuhuratController {
                 ms.telugu_name AS service_telugu_name,
                 ms.icon AS service_icon,
                 COALESCE(mo.customer_name, p.full_name) AS customer_display_name,
-                COALESCE(mo.customer_phone, u.phone) AS customer_contact_phone
+                COALESCE(mo.customer_phone, u.phone) AS customer_contact_phone,
+                c.state AS linked_consultation_state,
+                COALESCE(c.included_duration_seconds, 300) AS included_duration_seconds,
+                COALESCE(c.consumed_duration_seconds, mo.consultation_duration_seconds, 0) AS consumed_duration_seconds
          FROM muhurat_orders mo
          LEFT JOIN muhurat_services ms ON ms.id = mo.service_id OR ms.slug = mo.event_type
          LEFT JOIN users u ON u.id = mo.user_id
          LEFT JOIN profiles p ON p.id = mo.user_id
+         LEFT JOIN consultations c ON c.id = mo.consultation_id
          WHERE mo.payment_status = 'paid'
            AND mo.astrologer_id = $1
          ORDER BY mo.created_at DESC
@@ -374,11 +413,21 @@ export class MuhuratController {
 
       res.status(200).json({
         success: true,
-        data: (orders || []).map((o: any) => ({
-          ...o,
-          amount: Number(o.amount),
-          telugu_name: o.telugu_name || o.service_telugu_name || null,
-        })),
+        data: (orders || []).map((o: any) => {
+          const split = computeMuhuratRevenueSplit(Number(o.amount));
+          const includedSecs = Number(o.included_duration_seconds || MUHURAT_INCLUDED_DURATION_SECONDS);
+          const usedSecs = Math.min(includedSecs, Math.max(0, Number(o.consumed_duration_seconds || 0)));
+          return {
+            ...o,
+            amount: Number(o.amount),
+            vendor_commission: Number(o.vendor_commission || split.vendorCommission),
+            platform_commission: Number(o.platform_commission || split.platformCommission),
+            included_duration_seconds: includedSecs,
+            consumed_duration_seconds: usedSecs,
+            remaining_included_seconds: Math.max(0, includedSecs - usedSecs),
+            telugu_name: o.telugu_name || o.service_telugu_name || null,
+          };
+        }),
       });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
@@ -477,6 +526,12 @@ export class MuhuratController {
       ).catch(() => {});
 
       const io = getSocketServer();
+      if (nextStatus === 'COMPLETED' && order.astrologer_id) {
+        await MuhuratWorkflowService.creditMuhuratCommissionAtomic(id).catch((err) => {
+          console.warn('[Muhurat.respondToOrder] Commission credit warning:', err);
+        });
+      }
+
       await queryPostgres(
         `INSERT INTO notifications (user_id, title, body, type, data)
          VALUES ($1, $2, $3, 'muhurat_booking_update', $4)`,
@@ -509,6 +564,59 @@ export class MuhuratController {
       });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
+    }
+  }
+
+  static async startIncludedConsultation(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.userId;
+      const { id } = req.params;
+      if (!userId) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
+
+      const result = await MuhuratWorkflowService.startOrResumeIncludedCall(id, userId);
+      res.status(200).json({ success: true, data: result });
+    } catch (err: any) {
+      const code = Number(err?.statusCode || 500);
+      res.status(code).json({
+        success: false,
+        code: err?.code || undefined,
+        error: err?.message || 'Unable to start complimentary Muhurat consultation',
+      });
+    }
+  }
+
+  static async submitDetails(req: AuthenticatedRequest, res: Response): Promise<void> {
+    try {
+      const actorId = req.user?.userId;
+      const actorRole = req.user?.role || 'astrologer';
+      const { id } = req.params;
+
+      if (!actorId) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
+
+      const result = await MuhuratWorkflowService.submitMuhuratDetails({
+        muhuratOrderId: id,
+        actorId,
+        actorRole,
+        payload: req.body || {},
+      });
+
+      res.status(200).json({
+        success: true,
+        message: 'Muhurat details saved and sent to customer chat',
+        data: result,
+      });
+    } catch (err: any) {
+      const code = Number(err?.statusCode || 500);
+      res.status(code).json({
+        success: false,
+        error: err?.message || 'Failed to submit Muhurat details',
+      });
     }
   }
 }

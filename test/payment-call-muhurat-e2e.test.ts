@@ -433,13 +433,13 @@ test('M2/M4: Offline & stale-heartbeat vendors blocked without charge; ring time
 // MODULE 3, 5 & 6: Muhurat Customer Selection, Admin Reassignment, Vendor Accept/Reject & Isolation
 // -----------------------------------------------------------------------------
 test('M3/M5/M6: Customer selects astrologer -> paid -> strict vendor isolation -> reject -> admin reassign -> accept -> complete', async () => {
-  // 1. Customer books Marriage Muhurat choosing astro1Id + requestedTime
+  // 1. Customer books House Warming Muhurat choosing astro1Id + requestedTime
   const booking = await apiJson(
     '/api/muhurat/orders',
     {
       method: 'POST',
       body: JSON.stringify({
-        eventType: 'marriage',
+        eventType: 'house_warming',
         startDate: '2026-12-25',
         requestedTime: '09:30',
         place: 'Vijayawada, AP',

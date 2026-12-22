@@ -10,6 +10,7 @@ router.get('/astrologers', MuhuratController.listAvailableAstrologers);
 router.post('/calculate', MuhuratController.calculate);
 router.post('/order', authenticate, MuhuratController.createOrder);
 router.post('/orders', authenticate, MuhuratController.createOrder);
+router.post('/orders/:id/consultation/start', authenticate, validateUuidParam('id'), MuhuratController.startIncludedConsultation);
 router.get('/orders', authenticate, validatePagination, MuhuratController.listOrders);
 router.get('/my-orders', authenticate, validatePagination, MuhuratController.listOrders);
 router.get(
@@ -24,6 +25,13 @@ router.post(
   validateUuidParam('id'),
   requireRole(['astrologer', 'pandit', 'vendor', 'admin', 'super_admin']),
   MuhuratController.respondToOrder
+);
+router.post(
+  '/astrologer-orders/:id/submit-details',
+  authenticate,
+  validateUuidParam('id'),
+  requireRole(['astrologer', 'pandit', 'vendor', 'admin', 'super_admin']),
+  MuhuratController.submitDetails
 );
 
 export default router;

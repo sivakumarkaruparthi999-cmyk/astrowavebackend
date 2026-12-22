@@ -584,6 +584,13 @@ export class ConsultationsController {
 
       await queryPostgres('UPDATE astrologer_profiles SET is_busy = true WHERE id = $1', [astrologerId]);
 
+      if (consultation.muhurat_order_id) {
+        await queryPostgres(
+          `UPDATE muhurat_orders SET consultation_status = 'ACCEPTED', updated_at = NOW() WHERE id = $1`,
+          [consultation.muhurat_order_id]
+        ).catch(() => {});
+      }
+
       // Notify customer
       await queryPostgres(
         `INSERT INTO notifications (user_id, title, body, type, data)
@@ -596,6 +603,10 @@ export class ConsultationsController {
         const acceptPayload = {
           consultationId: consultation.id,
           status: 'ACCEPTED',
+          billingMode: consultation.billing_mode || 'PER_MINUTE',
+          muhuratOrderId: consultation.muhurat_order_id || null,
+          includedDurationSeconds: consultation.included_duration_seconds || null,
+          consumedDurationSeconds: consultation.consumed_duration_seconds || 0,
           astrologerJoined: Boolean(consultation.astrologer_joined_at),
           startTime: consultation.start_time || null,
           ratePerMinute: Number(consultation.rate_per_minute),
@@ -1379,6 +1390,13 @@ export class ConsultationsController {
         res.status(400).json({ success: false, error: `Consultation is already ${consultation.state}` });
         return;
       }
+      if (consultation.billing_mode === 'MUHURAT_INCLUDED_CONSULTATION') {
+        res.status(200).json({
+          success: true,
+          data: { consultationId: id, isPaused: false, billingMode: 'MUHURAT_INCLUDED_CONSULTATION' },
+        });
+        return;
+      }
 
       const config = await getPlatformBillingConfig();
       const graceSeconds = config.paymentGraceSeconds;
@@ -1557,6 +1575,44 @@ export class ConsultationsController {
               currentPauseSecs
           )
         : 0;
+
+      if (consultation.billing_mode === 'MUHURAT_INCLUDED_CONSULTATION') {
+        const includedDurationSeconds = Math.max(60, Number(consultation.included_duration_seconds || 300));
+        const usedTotal = Math.min(
+          includedDurationSeconds,
+          Number(consultation.consumed_duration_seconds || 0) + (consultation.state === 'ACTIVE' ? effectiveElapsedSeconds : 0)
+        );
+        const includedRemaining = Math.max(0, includedDurationSeconds - usedTotal);
+
+        res.status(200).json({
+          success: true,
+          data: {
+            consultationId: id,
+            state: consultation.state,
+            billingMode: 'MUHURAT_INCLUDED_CONSULTATION',
+            muhuratOrderId: consultation.muhurat_order_id || null,
+            includedDurationSeconds,
+            consumedDurationSeconds: usedTotal,
+            walletBalance,
+            ratePerMinute: 0,
+            remainingSeconds: includedRemaining,
+            elapsedBillableSeconds: usedTotal,
+            totalCharged: 0,
+            isPaused: false,
+            billingPausedAt: null,
+            totalPausedSeconds: 0,
+            graceUntil: null,
+            graceRemainingSeconds: null,
+            pauseReason: null,
+            stage: consultation.state === 'ENDED' && includedRemaining <= 0 ? 'EXPIRED' : 'OK',
+            lowBalanceWarningSeconds: config.lowBalanceWarningSeconds,
+            rechargeTriggerSeconds: config.rechargeTriggerSeconds,
+            paymentGraceSeconds: config.paymentGraceSeconds,
+            packages: [],
+          },
+        });
+        return;
+      }
 
       const remainingSeconds = Math.max(0, Math.floor((walletBalance / rate) * 60));
       const graceUntilMs = consultation.recharge_grace_until

@@ -274,13 +274,13 @@ test('M1/M6.2: All 5 recharge packages credit base amount once and reject GST do
 // -----------------------------------------------------------------------------
 // MODULE 2: Muhurat Fixed Service Pricing & Backend Order Enforcement
 // -----------------------------------------------------------------------------
-test('M2.1: Muhurat catalog returns all 10 English/Telugu services with exact fixed prices', async () => {
+test('M2.1: Muhurat catalog returns all 9 active English/Telugu services (with Marriage Muhurat removed)', async () => {
   const { status, body } = await apiJson('/api/muhurat/services');
   assert.equal(status, 200);
-  assert.equal(body.data.length, 10);
+  assert.equal(body.data.length, 9);
+  assert.ok(!body.data.some((s: any) => s.slug === 'marriage'), 'Marriage Muhurat must not be listed');
 
   const expectedPrices: Record<string, { price: number; te: string }> = {
-    marriage: { price: 2116, te: 'వివాహ ముహూర్తం' },
     house_warming: { price: 1116, te: 'గృహప్రవేశం' },
     travel: { price: 516, te: 'ప్రయాణ ముహూర్తం' },
     vehicle: { price: 516, te: 'వాహన ముహూర్తం' },
@@ -300,7 +300,7 @@ test('M2.1: Muhurat catalog returns all 10 English/Telugu services with exact fi
   }
 });
 
-test('M2.2: Booking all 10 Muhurat services ignores client price tampering and confirms order upon payment', async () => {
+test('M2.2: Booking all 9 active Muhurat services ignores client price tampering and confirms order upon payment', async () => {
   const servicesRes = await apiJson('/api/muhurat/services');
   const services = servicesRes.body.data;
 

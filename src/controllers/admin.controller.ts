@@ -7,6 +7,7 @@ import { StorageService } from '../services/storage.service.js';
 import { WalletService } from '../services/wallet.service.js';
 import { PaymentsService } from '../services/payments.service.js';
 import { getPlatformBillingConfig, updatePlatformBillingConfig } from '../services/platform-config.service.js';
+import { computeMuhuratRevenueSplit, MuhuratWorkflowService } from '../services/muhurat-workflow.service.js';
 import {
   getLast4Digits,
   maskBankAccountNumber,
@@ -96,15 +97,19 @@ export class AdminController {
       ).catch(() => ({ pending_count: 0, pending_amount: 0 }));
       const muhuratStats = await queryPostgresSingle(
         `SELECT COUNT(*) FILTER (WHERE payment_status = 'paid')::int AS paid_count,
-                COALESCE(SUM(amount) FILTER (WHERE payment_status = 'paid'), 0) AS paid_amount
+                COALESCE(SUM(amount) FILTER (WHERE payment_status = 'paid'), 0) AS paid_amount,
+                COALESCE(SUM(CASE WHEN vendor_commission > 0 THEN vendor_commission ELSE ROUND((amount * 0.50)::numeric, 2) END) FILTER (WHERE payment_status = 'paid'), 0) AS vendor_commission_total,
+                COALESCE(SUM(CASE WHEN platform_commission > 0 THEN platform_commission ELSE ROUND((amount - ROUND((amount * 0.50)::numeric, 2))::numeric, 2) END) FILTER (WHERE payment_status = 'paid'), 0) AS platform_commission_total
          FROM muhurat_orders`
-      ).catch(() => ({ paid_count: 0, paid_amount: 0 }));
+      ).catch(() => ({ paid_count: 0, paid_amount: 0, vendor_commission_total: 0, platform_commission_total: 0 }));
 
       const grossRevenue = Math.max(
         Number(consultRevenue?.gross_revenue || 0),
         Number(paymentRevenue?.revenue || 0)
       );
-      const platformEarnings = Number(consultRevenue?.platform_commission || 0);
+      const muhuratPlatformRevenue = Number(muhuratStats?.platform_commission_total || 0);
+      const muhuratVendorCommission = Number(muhuratStats?.vendor_commission_total || 0);
+      const platformEarnings = Number(consultRevenue?.platform_commission || 0) + muhuratPlatformRevenue;
 
       // 6. Real 7-day revenue trend from actual completed consultations
       const revenueTrend = await queryPostgres(`
@@ -162,6 +167,8 @@ export class AdminController {
           pendingWithdrawalsAmount: Number(payoutStats?.pending_amount || 0),
           paidMuhuratCount: Number(muhuratStats?.paid_count || 0),
           paidMuhuratAmount: Number(muhuratStats?.paid_amount || 0),
+          muhuratPlatformRevenue,
+          muhuratVendorCommission,
           revenueTrend: revenueTrend || [],
           recentUsers: recentUsers || [],
           recentConsultations: recentConsultations || [],
@@ -1166,6 +1173,12 @@ export class AdminController {
       const { id } = req.params;
       const { fixedPrice, name, teluguName, description, isActive } = req.body || {};
 
+      const targetSvc = await queryPostgresSingle('SELECT id, slug FROM muhurat_services WHERE id = $1', [id]);
+      if (targetSvc?.slug === 'marriage' && isActive === true) {
+        res.status(400).json({ success: false, error: 'Marriage Muhurat has been permanently discontinued for new bookings.' });
+        return;
+      }
+
       if (fixedPrice !== undefined && (isNaN(Number(fixedPrice)) || Number(fixedPrice) <= 0)) {
         res.status(400).json({ success: false, error: 'fixedPrice must be a positive number' });
         return;
@@ -1214,12 +1227,16 @@ export class AdminController {
                 COALESCE(mo.customer_name, p.full_name) AS customer_display_name,
                 COALESCE(mo.customer_phone, u.phone) AS customer_contact_phone,
                 COALESCE(mo.customer_email, u.email) AS customer_contact_email,
-                ap.display_name AS astrologer_name
+                ap.display_name AS astrologer_name,
+                c.state AS linked_consultation_state,
+                COALESCE(c.included_duration_seconds, 300) AS included_duration_seconds,
+                COALESCE(c.consumed_duration_seconds, mo.consultation_duration_seconds, 0) AS consumed_duration_seconds
          FROM muhurat_orders mo
          LEFT JOIN muhurat_services ms ON ms.id = mo.service_id OR ms.slug = mo.event_type
          LEFT JOIN users u ON u.id = mo.user_id
          LEFT JOIN profiles p ON p.id = mo.user_id
          LEFT JOIN astrologer_profiles ap ON ap.id = mo.astrologer_id
+         LEFT JOIN consultations c ON c.id = mo.consultation_id
          ORDER BY mo.created_at DESC
          LIMIT $1`,
         [limit]
@@ -1227,11 +1244,18 @@ export class AdminController {
 
       res.status(200).json({
         success: true,
-        data: (rows || []).map((r: any) => ({
-          ...r,
-          amount: Number(r.amount),
-          telugu_name: r.telugu_name || r.service_telugu_name || null,
-        })),
+        data: (rows || []).map((r: any) => {
+          const split = computeMuhuratRevenueSplit(Number(r.amount));
+          return {
+            ...r,
+            amount: Number(r.amount),
+            vendor_commission: Number(r.vendor_commission || (r.payment_status === 'paid' ? split.vendorCommission : 0)),
+            platform_commission: Number(r.platform_commission || (r.payment_status === 'paid' ? split.platformCommission : 0)),
+            included_duration_seconds: Number(r.included_duration_seconds || 300),
+            consumed_duration_seconds: Number(r.consumed_duration_seconds || 0),
+            telugu_name: r.telugu_name || r.service_telugu_name || null,
+          };
+        }),
       });
     } catch (err) {
       res.status(500).json({ success: false, error: (err as Error).message });
@@ -1328,6 +1352,16 @@ export class AdminController {
       ).catch(() => {});
 
       const io = getSocketServer();
+      if (updated.payment_status === 'paid' && targetAstrologerId) {
+        await MuhuratWorkflowService.ensureIncludedConsultation(id).catch((err) => {
+          console.warn('[Admin.updateMuhuratBooking] ensureIncludedConsultation warning:', err);
+        });
+      }
+      if (String(updated.status).toUpperCase() === 'COMPLETED' && updated.payment_status === 'paid' && targetAstrologerId) {
+        await MuhuratWorkflowService.creditMuhuratCommissionAtomic(id).catch((err) => {
+          console.warn('[Admin.updateMuhuratBooking] creditMuhuratCommissionAtomic warning:', err);
+        });
+      }
       if (isAstroChanging && targetAstrologerId && updated.payment_status === 'paid') {
         await queryPostgres(
           `INSERT INTO notifications (user_id, title, body, type, data)

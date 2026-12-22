@@ -23,6 +23,10 @@ import {
   findRecoverablePaymentForOrder,
 } from '../utils/razorpay-reconcile.js';
 import { getSocketServer } from '../websocket/socket.server.js';
+import {
+  computeMuhuratRevenueSplit,
+  MuhuratWorkflowService,
+} from './muhurat-workflow.service.js';
 
 /**
  * Parse a Razorpay SDK error object into a readable string.
@@ -442,6 +446,7 @@ export class PaymentsService {
     );
 
     if (paymentPurpose === 'muhurat_booking' && lockedPayment.muhurat_order_id) {
+      const mSplit = computeMuhuratRevenueSplit(totalPaidAmount);
       const mRes = await client.query(
         `UPDATE muhurat_orders
          SET payment_status = 'paid',
@@ -449,16 +454,27 @@ export class PaymentsService {
              payment_id = $1,
              razorpay_order_id = $2,
              razorpay_payment_id = $3,
+             vendor_commission = CASE WHEN vendor_commission > 0 THEN vendor_commission ELSE $4 END,
+             platform_commission = CASE WHEN platform_commission > 0 THEN platform_commission ELSE $5 END,
              paid_at = NOW(),
              assigned_at = CASE WHEN astrologer_id IS NOT NULL THEN COALESCE(assigned_at, NOW()) ELSE assigned_at END,
              updated_at = NOW()
-         WHERE id = $4
+         WHERE id = $6
          RETURNING astrologer_id, status, event_name`,
-        [lockedPayment.id, authoritativeOrderId, finalPaymentId, lockedPayment.muhurat_order_id]
+        [
+          lockedPayment.id,
+          authoritativeOrderId,
+          finalPaymentId,
+          mSplit.vendorCommission,
+          mSplit.platformCommission,
+          lockedPayment.muhurat_order_id,
+        ]
       );
       const updatedMuhurat = mRes.rows[0];
       assignedMuhuratAstrologerId = updatedMuhurat?.astrologer_id || null;
       muhuratEventName = updatedMuhurat?.event_name || null;
+
+      await MuhuratWorkflowService.ensureIncludedConsultation(lockedPayment.muhurat_order_id, client);
 
       await client.query(
         `INSERT INTO muhurat_booking_history (

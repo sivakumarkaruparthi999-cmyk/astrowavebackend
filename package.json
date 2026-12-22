@@ -23,6 +23,7 @@
     "test:upgrades": "NODE_ENV=test tsx --test test/platform-upgrades-e2e.test.ts",
     "test:payment-call-muhurat": "NODE_ENV=test tsx --test test/payment-call-muhurat-e2e.test.ts",
     "test:in-session-recharge": "NODE_ENV=test tsx --test test/in-session-recharge-e2e.test.ts",
+    "test:muhurat-workflow": "NODE_ENV=test tsx --test test/muhurat-workflow-e2e.test.ts",
     "test:critical": "NODE_ENV=test tsx --test test/critical-fixes-regression.test.ts",
     "test:socket": "NODE_ENV=test tsx --test test/socket-duplicate-message.test.ts",
     "test:firebase": "NODE_ENV=test tsx --test test/firebase-auth.test.ts",

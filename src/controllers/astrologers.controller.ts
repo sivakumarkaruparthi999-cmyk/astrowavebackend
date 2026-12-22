@@ -506,8 +506,16 @@ export class AstrologersController {
            WHERE provider_id = $1`,
           [astrologerId]
         ),
-        queryPostgresSingle<{ total_net: number }>(
-          'SELECT COALESCE(SUM(provider_net_amount), 0) AS total_net FROM commissions WHERE provider_id = $1',
+        queryPostgresSingle<{
+          total_net: number;
+          muhurat_net: number;
+          consultation_net: number;
+        }>(
+          `SELECT COALESCE(SUM(provider_net_amount), 0) AS total_net,
+                  COALESCE(SUM(provider_net_amount) FILTER (WHERE reference_type = 'muhurat'), 0) AS muhurat_net,
+                  COALESCE(SUM(provider_net_amount) FILTER (WHERE reference_type = 'consultation'), 0) AS consultation_net
+           FROM commissions
+           WHERE provider_id = $1`,
           [astrologerId]
         ),
         queryPostgresSingle<{ today_net: number }>(
@@ -586,6 +594,8 @@ export class AstrologersController {
 
       const normalizedEarnings = {
         total_earned: totalEarned,
+        muhurat_earnings: Number(commissionsSummary?.muhurat_net ?? 0),
+        consultation_earnings: Number(commissionsSummary?.consultation_net ?? 0),
         available_balance: availableBalance,
         pending_balance: pendingBalance,
         withdrawable_balance: withdrawableBalance,
