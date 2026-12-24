@@ -649,10 +649,35 @@ export class AdminController {
              bio = COALESCE($10, bio),
              experience_years = COALESCE($11, experience_years),
              is_online = COALESCE($12, is_online),
+             is_busy = CASE WHEN $12 = false THEN false ELSE is_busy END,
+             availability_state = CASE
+               WHEN $12 = true THEN CASE WHEN is_busy THEN 'BUSY' ELSE 'ONLINE' END
+               WHEN $12 = false THEN 'OFFLINE'
+               ELSE availability_state
+             END,
+             last_heartbeat_at = CASE WHEN $12 = true THEN NULL ELSE last_heartbeat_at END,
+             active_socket_count = CASE WHEN $12 = false THEN 0 ELSE active_socket_count END,
              updated_at = NOW()
          WHERE id = $3`,
         [verifiedBool, statusParam, id, chatPrice, callPrice, muhuratBool, chatBool, callBool, displayName ?? null, bio ?? null, expNum, onlineBool]
       );
+
+      if (onlineBool !== null) {
+        const io = getSocketServer();
+        if (io) {
+          io.emit('astrologer_presence_changed', {
+            astrologerId: id,
+            isOnline: onlineBool,
+            availabilityState: onlineBool ? 'ONLINE' : 'OFFLINE',
+          });
+          io.emit('astrologer_status_changed', {
+            astrologerId: id,
+            isOnline: onlineBool,
+            ...(onlineBool === false ? { isBusy: false, activeConsultationType: null } : {}),
+            availabilityState: onlineBool ? 'ONLINE' : 'OFFLINE',
+          });
+        }
+      }
 
       if (displayName) {
         await queryPostgres(

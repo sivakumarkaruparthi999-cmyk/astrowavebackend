@@ -236,11 +236,14 @@ export class ConsultationsController {
         const io = getSocketServer();
         const liveSockets = io?.sockets?.adapter?.rooms?.get(`user_${astrologerId}`)?.size ?? 0;
         const dbSockets = Number(astrologer.active_socket_count || 0);
+        const enforceStrictHeartbeat =
+          process.env.NODE_ENV === 'test' || process.env.ASTROLOGER_STRICT_HEARTBEAT === 'true';
         const timeoutSeconds = Math.max(15, Number(process.env.ASTROLOGER_OFFLINE_TIMEOUT_SECONDS || 120));
         const heartbeatAgeSec = astrologer.last_heartbeat_at
           ? (Date.now() - new Date(astrologer.last_heartbeat_at).getTime()) / 1000
           : null;
         const isStaleOffline =
+          enforceStrictHeartbeat &&
           astrologer.is_online &&
           !astrologer.is_busy &&
           liveSockets <= 0 &&

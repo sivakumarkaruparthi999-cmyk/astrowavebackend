@@ -65,7 +65,11 @@ async function bootstrap() {
 
   // Initialize Socket handlers
   initSocketServer(io);
-  startAstrologerAvailabilitySweep();
+  // Only run background auto-offline sweep when explicitly opted in so server restarts
+  // or backgrounded mobile/web sessions do not wipe verified astrologers offline.
+  if (process.env.ENABLE_ASTROLOGER_SWEEP === 'true') {
+    startAstrologerAvailabilitySweep();
+  }
 
   server.listen(PORT, '0.0.0.0', async () => {
     logger.info(`🚀 AstroWave Backend Server started on port ${PORT}`, {

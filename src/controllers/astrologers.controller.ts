@@ -16,7 +16,7 @@ export class AstrologersController {
                 ap.experience_years, ap.hourly_rate, ap.per_minute_rate,
                 ap.call_per_minute_rate, ap.is_muhurat_eligible,
                 ap.is_chat_enabled, ap.is_call_enabled,
-                ap.is_verified, ap.verification_status, ap.is_online, ap.is_busy, ap.rating,
+                ap.is_verified, ap.verification_status, ap.is_online, ap.is_busy, ap.availability_state, ap.rating,
                 ap.total_reviews, ap.total_consultations, ap.languages, ap.specializations,
                 (SELECT c.type FROM consultations c WHERE c.astrologer_id = u.id AND c.state IN ('ACTIVE', 'ACCEPTED') ORDER BY c.created_at DESC LIMIT 1) AS active_consultation_type,
                 (SELECT COUNT(*)::int FROM consultations c WHERE c.astrologer_id = u.id AND c.state = 'REQUESTED') AS waiting_users_count

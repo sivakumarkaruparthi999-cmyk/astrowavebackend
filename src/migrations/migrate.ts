@@ -64,6 +64,7 @@ export async function runMigrations(closePool: boolean = true) {
       '035_payment_call_muhurat_availability.sql',
       '036_in_session_recharge_and_billing_config.sql',
       '037_muhurat_workflow_complimentary_call_and_50_split.sql',
+      '038_restore_astrologers_online_availability.sql',
     ];
 
     let appliedCount = 0;
